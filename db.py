@@ -37,6 +37,9 @@ class DB:
             );
             """
         )
+        cols = [r[1] for r in self.c.execute("PRAGMA table_info(schedules)")]
+        if "created" not in cols:  # база з попередньої версії
+            self.c.execute("ALTER TABLE schedules ADD COLUMN created TEXT NOT NULL DEFAULT ''")
         self.c.commit()
 
     @staticmethod
@@ -78,6 +81,12 @@ class DB:
         ).fetchall()
         return {r["day"]: r["hash"] for r in rows}
 
+    def get_created(self, addr_key: str) -> dict:
+        rows = self.c.execute(
+            "SELECT day, created FROM schedules WHERE addr_key=?", (addr_key,)
+        ).fetchall()
+        return {r["day"]: r["created"] for r in rows}
+
     def has_addr(self, addr_key: str) -> bool:
         """Чи вже був хоча б один успішний запит графіка для цієї адреси."""
         return self.c.execute(
@@ -88,11 +97,12 @@ class DB:
         self.c.execute("INSERT OR IGNORE INTO addrs(addr_key) VALUES(?)", (addr_key,))
         self.c.commit()
 
-    def put_day(self, addr_key: str, day: str, h: str, times: dict) -> None:
+    def put_day(self, addr_key: str, day: str, h: str, times: dict, created: str = "") -> None:
         self.c.execute(
-            "INSERT INTO schedules(addr_key, day, hash, times) VALUES(?,?,?,?) "
-            "ON CONFLICT(addr_key, day) DO UPDATE SET hash=excluded.hash, times=excluded.times",
-            (addr_key, day, h, json.dumps(times, ensure_ascii=False)),
+            "INSERT INTO schedules(addr_key, day, hash, times, created) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(addr_key, day) DO UPDATE SET hash=excluded.hash, times=excluded.times, "
+            "created=excluded.created",
+            (addr_key, day, h, json.dumps(times, ensure_ascii=False), created),
         )
         self.c.commit()
 
