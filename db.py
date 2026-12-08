@@ -36,6 +36,16 @@ class DB:
             CREATE TABLE IF NOT EXISTS addrs (
                 addr_key TEXT PRIMARY KEY
             );
+            CREATE TABLE IF NOT EXISTS events (
+                id        TEXT PRIMARY KEY,
+                kind      TEXT NOT NULL,
+                city_id   INTEGER NOT NULL,
+                street_id INTEGER NOT NULL,
+                buildings TEXT NOT NULL,
+                start     TEXT NOT NULL,
+                "end"     TEXT NOT NULL,
+                comment   TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS meta (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -71,8 +81,13 @@ class DB:
         if "joined" not in cols:
             self.c.execute("ALTER TABLE accounts ADD COLUMN joined TEXT NOT NULL DEFAULT ''")
             self.c.execute("ALTER TABLE accounts ADD COLUMN source TEXT NOT NULL DEFAULT ''")
-        if "night" not in [r[1] for r in self.c.execute("PRAGMA table_info(accounts)")]:
+        acols = [r[1] for r in self.c.execute("PRAGMA table_info(accounts)")]
+        if "night" not in acols:
             self.c.execute("ALTER TABLE accounts ADD COLUMN night INTEGER NOT NULL DEFAULT 1")
+        if "remind_min" not in acols:
+            self.c.execute("ALTER TABLE accounts ADD COLUMN remind_min INTEGER NOT NULL DEFAULT 30")
+        if "summary" not in acols:
+            self.c.execute("ALTER TABLE accounts ADD COLUMN summary INTEGER NOT NULL DEFAULT 1")
         # власник бота — найперший користувач (той, хто його створив і запустив першим)
         if not self.c.execute("SELECT 1 FROM meta WHERE key='admin'").fetchone():
             first = self.c.execute("SELECT chat_id FROM accounts ORDER BY rowid LIMIT 1").fetchone()
@@ -144,15 +159,58 @@ class DB:
                        "ON CONFLICT(chat_id) DO UPDATE SET active=excluded.active", (chat_id, int(active)))
         self.c.commit()
 
+    # ---------- налаштування ----------
+    # night: 0 — тиха ніч вимкнена; 7/8/9 — без звуку з 22:00 до цієї години (1 — старе «увімкнено» = 7)
+    def settings(self, chat_id: int) -> dict:
+        r = self.c.execute("SELECT night, remind_min, summary FROM accounts WHERE chat_id=?",
+                           (chat_id,)).fetchone()
+        if not r:
+            return {"wake": 7, "remind_min": 30, "summary": True}
+        night = int(r["night"])
+        return {"wake": 7 if night == 1 else night, "remind_min": int(r["remind_min"]),
+                "summary": bool(r["summary"])}
+
+    def set_setting(self, chat_id: int, field: str, value: int) -> None:
+        assert field in ("night", "remind_min", "summary")
+        self.c.execute("INSERT OR IGNORE INTO accounts(chat_id, active) VALUES(?,1)", (chat_id,))
+        self.c.execute(f"UPDATE accounts SET {field}=? WHERE chat_id=?", (int(value), chat_id))
+        self.c.commit()
+
     def night_mode(self, chat_id: int) -> bool:
-        """Нічний режим (беззвучні сповіщення вночі). За замовчуванням увімкнений."""
-        r = self.c.execute("SELECT night FROM accounts WHERE chat_id=?", (chat_id,)).fetchone()
-        return bool(r["night"]) if r else True
+        """Чи увімкнена тиха ніч (беззвучні сповіщення вночі)."""
+        return self.settings(chat_id)["wake"] > 0
 
     def set_night_mode(self, chat_id: int, on: bool) -> None:
-        self.c.execute("INSERT INTO accounts(chat_id, active, night) VALUES(?,1,?) "
-                       "ON CONFLICT(chat_id) DO UPDATE SET night=excluded.night", (chat_id, int(on)))
+        self.set_setting(chat_id, "night", 7 if on else 0)
+
+    def summary_accounts(self) -> list:
+        """Активні користувачі з увімкненим ранковим зведенням і хоча б однією адресою."""
+        return self.c.execute(
+            "SELECT a.chat_id, a.night FROM accounts a WHERE a.active=1 AND a.summary=1 "
+            "AND EXISTS (SELECT 1 FROM subs s WHERE s.chat_id=a.chat_id)").fetchall()
+
+    def all_chats(self) -> list:
+        return [r["chat_id"] for r in self.c.execute("SELECT chat_id FROM accounts ORDER BY rowid")]
+
+    # ---------- планові роботи та аварійні відключення ----------
+    def active_streets(self) -> list:
+        return self.c.execute(
+            "SELECT DISTINCT s.city_id, s.street_id FROM subs s LEFT JOIN accounts a ON a.chat_id=s.chat_id "
+            "WHERE COALESCE(a.active, 1) = 1").fetchall()
+
+    def put_events(self, events: list) -> None:
+        for e in events:
+            self.c.execute(
+                'INSERT INTO events(id, kind, city_id, street_id, buildings, start, "end", comment) '
+                'VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET buildings=excluded.buildings, '
+                'start=excluded.start, "end"=excluded."end", comment=excluded.comment',
+                (e["id"], e["kind"], e["city_id"], e["street_id"], e["buildings"], e["start"], e["end"],
+                 e["comment"]))
         self.c.commit()
+
+    def street_events(self, city_id: int, street_id: int) -> list:
+        return self.c.execute("SELECT * FROM events WHERE city_id=? AND street_id=? ORDER BY start",
+                              (city_id, street_id)).fetchall()
 
     def subs(self, chat_id: int) -> list:
         return self.c.execute("SELECT * FROM subs WHERE chat_id=? ORDER BY id", (chat_id,)).fetchall()
@@ -240,5 +298,7 @@ class DB:
 
     def cleanup(self, before_day: str) -> None:
         self.c.execute("DELETE FROM schedules WHERE day < ?", (before_day,))
+        self.c.execute('DELETE FROM events WHERE substr(CASE WHEN "end" = \'\' THEN start ELSE "end" END, 1, 10) < ?',
+                       (before_day,))
         self.c.execute("DELETE FROM sent WHERE day < ?", (before_day,))
         self.c.commit()
