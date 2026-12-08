@@ -9,9 +9,11 @@ GitHub запускає його за розкладом (див. .github/workfl
 яку workflow зберігає між запусками в кеші GitHub (не в публічному репозиторії).
 """
 import asyncio
+import html
 import logging
 import os
 import time
+from datetime import datetime, timedelta
 
 os.makedirs("state", exist_ok=True)
 os.environ.setdefault("DB_PATH", "state/bot.db")
@@ -24,14 +26,38 @@ import bot  # noqa: E402
 
 log = logging.getLogger("run_once")
 RUN_SECONDS = int(float(os.environ.get("RUN_MINUTES", "8")) * 60)
+GAP_ALERT_MIN = 15  # перерва в роботі довша за це — повідомити власника
 
 
-async def guarded(coro, name: str) -> None:
-    """Помилка у фоновому завданні не повинна зупиняти бота."""
+async def guarded(coro, name: str, tg_bot=None) -> None:
+    """Помилка у фоновому завданні не повинна зупиняти бота — лише сповістити власника."""
     try:
         await coro
-    except Exception:
+    except Exception as e:
         log.exception("Помилка у %s", name)
+        if tg_bot is not None:
+            await bot.alert_admin(tg_bot, f"⚠️ <b>Помилка в боті</b> ({name}):\n"
+                                          f"<code>{html.escape(type(e).__name__ + ': ' + str(e))[:300]}</code>",
+                                  key=f"err_{name}", every_min=60)
+
+
+async def startup_checks(tg_bot) -> None:
+    """На старті: чи не було довгої перерви і чи не відновлювали базу з резервної копії."""
+    now = datetime.now(bot.TZ)
+    last = db_meta("heartbeat")
+    if last:
+        prev = datetime.fromisoformat(last)
+        if now - prev > timedelta(minutes=GAP_ALERT_MIN):
+            await bot.alert_admin(tg_bot, f"⚠️ <b>Бот не працював</b> з {prev.strftime('%d.%m %H:%M')} "
+                                          f"до {now.strftime('%H:%M')} "
+                                          f"({bot.fmt_dur(bot.minutes_between(prev, now))}). Зараз знову працює.")
+    if os.environ.get("RESTORED") == "1":
+        await bot.alert_admin(tg_bot, "♻️ <b>Кеш GitHub зник — базу відновлено з резервної копії.</b>\n"
+                                      f"Адрес у базі: {len(bot.db.active_subs())}. Перевірте, чи все на місці.")
+
+
+def db_meta(key: str) -> str:
+    return bot.db.meta_get(key)
 
 
 class JobCtx:
@@ -48,6 +74,7 @@ async def main() -> None:
     async with app:  # initialize: завантажує збережені діалоги
         await app.bot.delete_webhook(drop_pending_updates=False)
         ctx = JobCtx(app.bot)
+        await startup_checks(app.bot)
         next_remind = 0.0
         next_poll = 0.0
         poll_task = remind_task = None
@@ -55,11 +82,12 @@ async def main() -> None:
             now = time.monotonic()
             # перевірка сайту й нагадування йдуть у фоні — бот тим часом відповідає на повідомлення
             if now >= next_poll and (poll_task is None or poll_task.done()):
-                poll_task = asyncio.create_task(guarded(bot.poll_job(ctx), "poll_job"))
+                poll_task = asyncio.create_task(guarded(bot.poll_job(ctx), "poll_job", app.bot))
                 next_poll = now + bot.CHECK_INTERVAL_MIN * 60
             if now >= next_remind and (remind_task is None or remind_task.done()):
-                remind_task = asyncio.create_task(guarded(bot.remind_job(ctx), "remind_job"))
+                remind_task = asyncio.create_task(guarded(bot.remind_job(ctx), "remind_job", app.bot))
                 next_remind = now + 60
+                bot.db.meta_set("heartbeat", datetime.now(bot.TZ).isoformat())  # «бот живий»
 
             wait = int(min(next_remind, next_poll, deadline) - time.monotonic())
             wait = max(1, min(25, wait))
