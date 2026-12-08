@@ -35,6 +35,24 @@ jobs:
           key: state-${{ github.run_id }}
           restore-keys: state-
 
+      - name: Кешу немає — взяти останню резервну копію
+        if: hashFiles('state.enc') == ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          art=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" \
+            -q '[.artifacts[] | select(.name | startswith("backup-")) | select(.expired | not)]
+                | sort_by(.created_at) | last | "\(.workflow_run.id) \(.name)"' || true)
+          if [ -n "$art" ] && [ "$art" != "null null" ]; then
+            set -- $art
+            gh run download "$1" --repo "$GITHUB_REPOSITORY" -n "$2" -D restore \
+              && mv restore/state.enc state.enc && echo "RESTORED=1" >> "$GITHUB_ENV" \
+              && echo "Відновлено з резервної копії $2"
+          else
+            echo "Резервних копій немає — починаю з нуля"
+          fi
+
       - name: Розшифрувати стан
         env:
           KEY: ${{ secrets.BOT_TOKEN }}
@@ -66,6 +84,20 @@ jobs:
         with:
           path: state.enc
           key: state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Дата для резервної копії
+        if: always()
+        run: echo "DAY=$(date -u +%F)" >> "$GITHUB_ENV"
+
+      - name: Резервна копія (одна на добу, зберігається 30 днів, зашифрована)
+        if: always() && hashFiles('state.enc') != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: backup-${{ env.DAY }}
+          path: state.enc
+          retention-days: 30
+          overwrite: true
 
       - name: Прибрати старі копії стану й не дати GitHub вимкнути розклад
         if: always()
