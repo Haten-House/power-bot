@@ -115,18 +115,19 @@ def otg_name(city: dict) -> str:
 
 # ---------- надсилання ----------
 async def safe_send(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str,
-                    photos: list | None = None) -> None:
+                    photos: list | None = None, reply_markup=None) -> None:
     """Текст + 0, 1 або кілька картинок (кілька — одним альбомом)."""
     photos = photos or []
     try:
         if len(photos) == 1 and len(text) <= 1024:
-            await ctx.bot.send_photo(chat_id, photos[0], caption=text, parse_mode=ParseMode.HTML)
+            await ctx.bot.send_photo(chat_id, photos[0], caption=text, parse_mode=ParseMode.HTML,
+                                     reply_markup=reply_markup)
             return
         if len(photos) == 1:
             await ctx.bot.send_photo(chat_id, photos[0])
         elif photos:
             await ctx.bot.send_media_group(chat_id, [InputMediaPhoto(p) for p in photos[:10]])
-        await ctx.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML)
+        await ctx.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
     except Forbidden:
         log.info("Користувач %s заблокував бота — вимикаю", chat_id)
         db.set_active(chat_id, False)
@@ -140,7 +141,7 @@ async def send_schedule(ctx: ContextTypes.DEFAULT_TYPE, sub, header: str = "") -
     now = datetime.now(TZ)
     text = (header + "\n\n" if header else "") + schedule_text(days, sub["address"], sub["grp"], now)
     pngs = await asyncio.to_thread(render_days, days, sub["grp"], now, db.get_created(key))
-    await safe_send(ctx, sub["chat_id"], text, pngs)
+    await safe_send(ctx, sub["chat_id"], text, pngs, main_kb(db.is_active(sub["chat_id"])))
 
 
 def short_label(sub) -> str:
