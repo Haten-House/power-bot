@@ -19,7 +19,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
                           ConversationHandler, MessageHandler, filters)
 from telegram.warnings import PTBUserWarning
 
-from db import DB
+from db import DB, MAX_ADDRESSES
 from schedule import (MAYBE, OFF, TZ, day_title, fmt_dur, fmt_range, intervals, minutes_between,
                       render_days, schedule_text, times_hash)
 from toe_api import ToeApi, ToeApiError, not_in_schedule, resolve_group
@@ -54,9 +54,11 @@ db = DB(DB_PATH)
 api = ToeApi()
 
 BTN_SCHEDULE = "📅 Графік"
-BTN_ADDRESS = "🏠 Змінити адресу"
-BTN_MUTE = "🔕 Вимкнути сповіщення"
-BTN_UNMUTE = "🔔 Увімкнути сповіщення"
+BTN_ADDRESS = "🏠 Адреси"
+BTN_MUTE = "🔕 Вимкнути"
+BTN_UNMUTE = "🔔 Увімкнути"
+# написи кнопок із попередньої версії (у старих чатах вони ще можуть бути)
+OLD_ADDRESS, OLD_MUTE, OLD_UNMUTE = "🏠 Змінити адресу", "🔕 Вимкнути сповіщення", "🔔 Увімкнути сповіщення"
 
 CITY, STREET, HOUSE = range(3)
 MAX_BUTTONS = 24
@@ -64,7 +66,7 @@ MAX_BUTTONS = 24
 
 def main_kb(active: bool = True) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        [[BTN_SCHEDULE], [BTN_ADDRESS, BTN_MUTE if active else BTN_UNMUTE]],
+        [[BTN_SCHEDULE, BTN_ADDRESS, BTN_MUTE if active else BTN_UNMUTE]],
         resize_keyboard=True,
     )
 
@@ -132,13 +134,21 @@ async def safe_send(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str,
         log.warning("Не вдалося надіслати %s: %s", chat_id, e)
 
 
-async def send_schedule(ctx: ContextTypes.DEFAULT_TYPE, user, header: str = "") -> None:
-    key = db.addr_key(user["city_id"], user["street_id"], user["building"], user["grp"])
+async def send_schedule(ctx: ContextTypes.DEFAULT_TYPE, sub, header: str = "") -> None:
+    key = db.key_of(sub)
     days = db.get_days(key)
     now = datetime.now(TZ)
-    text = (header + "\n\n" if header else "") + schedule_text(days, user["address"], user["grp"], now)
-    pngs = await asyncio.to_thread(render_days, days, user["grp"], now, db.get_created(key))
-    await safe_send(ctx, user["chat_id"], text, pngs)
+    text = (header + "\n\n" if header else "") + schedule_text(days, sub["address"], sub["grp"], now)
+    pngs = await asyncio.to_thread(render_days, days, sub["grp"], now, db.get_created(key))
+    await safe_send(ctx, sub["chat_id"], text, pngs)
+
+
+def short_label(sub) -> str:
+    """Коротка назва адреси для кнопки: 'Тернопіль, Степана Бандери 84'."""
+    city, _, rest = sub["address"].partition(", ")
+    street = rest.rsplit(", буд.", 1)[0]
+    street = re.sub(r"^(вул|просп|пров|бул|бульв|пл|наб)\.\s*", "", street)
+    return f"{city}, {street} {sub['building']}"[:48]
 
 
 async def refresh_addr(city_id: int, street_id: int, building: str, grp: str) -> list:
@@ -163,18 +173,19 @@ async def refresh_addr(city_id: int, street_id: int, building: str, grp: str) ->
 
 # ---------- реєстрація адреси ----------
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    user = db.get_user(update.effective_chat.id)
-    if user and update.message.text.startswith("/start"):
+    chat_id = update.effective_chat.id
+    if db.subs(chat_id):
         await update.message.reply_text(
-            f"Ви вже підписані на адресу:\n📍 {user['address']} (черга {user['grp']})\n\n"
-            f"Щоб змінити — натисніть «{BTN_ADDRESS}».",
-            reply_markup=main_kb(bool(user["active"])),
+            "👋 Ваші адреси збережено. Графік — кнопка «📅 Графік», "
+            "додати або видалити адресу — «🏠 Адреси».",
+            reply_markup=main_kb(db.is_active(chat_id)),
         )
         return ConversationHandler.END
     await update.message.reply_text(
         "👋 Я повідомлятиму за "
         f"{REMIND_BEFORE_MIN} хв до вимкнення і до увімкнення світла за графіком "
-        "Тернопільобленерго, а також про будь-які зміни в графіку.\n\n"
+        "Тернопільобленерго, а також про будь-які зміни в графіку. "
+        f"Можна додати до {MAX_ADDRESSES} адрес.\n\n"
         "🏙 Напишіть назву вашого населеного пункту (напр. <b>Тернопіль</b>):",
         parse_mode=ParseMode.HTML,
     )
@@ -309,69 +320,150 @@ async def finish(update: Update, ctx: ContextTypes.DEFAULT_TYPE, house: dict) ->
     groups = await api.building_groups(city["id"], street["id"], building)
     grp = resolve_group(house, groups)
     address = f"{city.get('name')}, {street.get('name')}, буд. {building}"
-    db.save_user(chat_id, city["id"], street["id"], building, grp, address)
+    sub_id, why = db.add_sub(chat_id, city["id"], street["id"], building, grp, address)
     ctx.user_data.clear()
-    await ctx.bot.send_message(
-        chat_id,
-        f"✅ Готово! Адресу збережено:\n📍 {html.escape(address)}\n⚡ Черга <b>{html.escape(grp)}</b>\n\n"
-        f"Я перевіряю графік кожні {CHECK_INTERVAL_MIN} хв і нагадаю за {REMIND_BEFORE_MIN} хв "
-        "до вимкнення та увімкнення.",
-        parse_mode=ParseMode.HTML, reply_markup=main_kb(True),
-    )
+    active = db.is_active(chat_id)
+    if why == "limit":
+        await ctx.bot.send_message(chat_id, f"⚠️ Можна зберегти не більше {MAX_ADDRESSES} адрес. "
+                                            "Видаліть зайву в «🏠 Адреси».", reply_markup=main_kb(active))
+        return ConversationHandler.END
+    if why == "dup":
+        await ctx.bot.send_message(chat_id, "ℹ️ Ця адреса вже є у вашому списку.", reply_markup=main_kb(active))
+    else:
+        await ctx.bot.send_message(
+            chat_id,
+            f"✅ Адресу додано:\n📍 {html.escape(address)}\n⚡ Черга <b>{html.escape(grp)}</b>\n\n"
+            f"Нагадаю за {REMIND_BEFORE_MIN} хв до вимкнення та увімкнення і повідомлю, "
+            "якщо графік зміниться.",
+            parse_mode=ParseMode.HTML, reply_markup=main_kb(active),
+        )
+    sub = db.sub(chat_id, sub_id)
     try:
-        await refresh_addr(city["id"], street["id"], building, grp)
+        await refresh_addr(sub["city_id"], sub["street_id"], sub["building"], sub["grp"])
     except ToeApiError as e:
         log.warning("first schedule fetch: %s", e)
-    await send_schedule(ctx, db.get_user(chat_id))
+    await send_schedule(ctx, sub)
     return ConversationHandler.END
 
 
 async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     ctx.user_data.clear()
-    user = db.get_user(update.effective_chat.id)
-    await update.message.reply_text("Скасовано.", reply_markup=main_kb(bool(user["active"])) if user else None)
+    await update.message.reply_text("Скасовано.", reply_markup=main_kb(db.is_active(update.effective_chat.id)))
+    return ConversationHandler.END
+
+
+async def cancel_to_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    """Натиснули кнопку меню посеред введення адреси — виходимо з діалогу й виконуємо її."""
+    ctx.user_data.clear()
+    t = update.message.text
+    if t == BTN_SCHEDULE:
+        await show_schedule(update, ctx)
+    elif t in (BTN_ADDRESS, OLD_ADDRESS):
+        await show_addresses(update, ctx)
+    elif t in (BTN_MUTE, OLD_MUTE):
+        await mute(update, ctx)
+    else:
+        await unmute(update, ctx)
     return ConversationHandler.END
 
 
 # ---------- кнопки меню ----------
-async def show_schedule(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    user = db.get_user(update.effective_chat.id)
-    if not user:
-        await update.message.reply_text("Спершу вкажіть адресу: /start")
-        return
+async def show_one(ctx: ContextTypes.DEFAULT_TYPE, sub) -> None:
     try:
-        await refresh_addr(user["city_id"], user["street_id"], user["building"], user["grp"])
+        await refresh_addr(sub["city_id"], sub["street_id"], sub["building"], sub["grp"])
     except ToeApiError as e:
         log.warning("manual refresh: %s", e)
-    await send_schedule(ctx, user)
+    await send_schedule(ctx, sub)
+
+
+async def show_schedule(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    subs = db.subs(update.effective_chat.id)
+    if not subs:
+        await update.message.reply_text("Спершу додайте адресу: /start")
+        return
+    if len(subs) == 1:
+        await show_one(ctx, subs[0])
+        return
+    rows = [[InlineKeyboardButton(f"📍 {short_label(s)}", callback_data=f"show:{s['id']}")] for s in subs]
+    rows.append([InlineKeyboardButton("📋 Усі адреси", callback_data="show:all")])
+    await update.message.reply_text("Графік для якої адреси?", reply_markup=InlineKeyboardMarkup(rows))
+
+
+def addresses_view(chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    subs = db.subs(chat_id)
+    if subs:
+        text = "🏠 <b>Ваші адреси</b>\nНатисніть на адресу, щоб побачити графік, або 🗑, щоб видалити."
+    else:
+        text = "🏠 У вас ще немає адрес."
+    rows = [[InlineKeyboardButton(f"📍 {short_label(s)}", callback_data=f"show:{s['id']}"),
+             InlineKeyboardButton("🗑", callback_data=f"del:{s['id']}")] for s in subs]
+    if len(subs) < MAX_ADDRESSES:
+        rows.append([InlineKeyboardButton("➕ Додати адресу", callback_data="add")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def show_addresses(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    text, kb = addresses_view(update.effective_chat.id)
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Inline-кнопки: show:<id>|all, del:<id>, delok:<id>, delno."""
+    q = update.callback_query
+    chat_id = update.effective_chat.id
+    action, _, arg = q.data.partition(":")
+    if action == "show":
+        subs = db.subs(chat_id) if arg == "all" else [s for s in [db.sub(chat_id, int(arg))] if s]
+        if not subs:
+            await q.answer("Цієї адреси вже немає", show_alert=True)
+            return
+        await q.answer("Завантажую графік…")
+        for sub in subs:
+            await show_one(ctx, sub)
+        return
+    if action == "del":
+        sub = db.sub(chat_id, int(arg))
+        await q.answer()
+        if not sub:
+            return
+        await q.edit_message_text(
+            f"Видалити адресу?\n📍 {html.escape(sub['address'])}", parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Так, видалити", callback_data=f"delok:{arg}"),
+                                                InlineKeyboardButton("↩️ Ні", callback_data="delno")]]),
+        )
+        return
+    if action == "delok":
+        db.delete_sub(chat_id, int(arg))
+        await q.answer("Адресу видалено")
+    else:
+        await q.answer()
+    text, kb = addresses_view(chat_id)
+    await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
 async def mute(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    if db.get_user(update.effective_chat.id):
-        db.set_active(update.effective_chat.id, False)
-    await update.message.reply_text("🔕 Сповіщення вимкнено.", reply_markup=main_kb(False))
+    db.set_active(update.effective_chat.id, False)
+    await update.message.reply_text("🔕 Сповіщення вимкнено. Графік можна дивитися як і раніше.",
+                                    reply_markup=main_kb(False))
 
 
 async def unmute(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    if not db.get_user(update.effective_chat.id):
-        await update.message.reply_text("Спершу вкажіть адресу: /start")
-        return
     db.set_active(update.effective_chat.id, True)
     await update.message.reply_text("🔔 Сповіщення увімкнено.", reply_markup=main_kb(True))
 
 
 async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "/start — вказати адресу\n/grafik — графік на сьогодні й завтра\n"
-        "/address — змінити адресу\n/stop — вимкнути сповіщення\n/resume — увімкнути знову"
+        "/start — почати\n/grafik — графік\n/address — мої адреси\n"
+        "/stop — вимкнути сповіщення\n/resume — увімкнути знову\n/cancel — скасувати введення адреси"
     )
 
 
 # ---------- фонові завдання ----------
 def users_by_addr() -> dict:
     groups = defaultdict(list)
-    for u in db.active_users():
-        groups[db.addr_key(u["city_id"], u["street_id"], u["building"], u["grp"])].append(u)
+    for s in db.active_subs():
+        groups[db.key_of(s)].append(s)
     return groups
 
 
@@ -444,8 +536,9 @@ async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def remind(ctx, users, key: str, day: str, text: str) -> None:
     for u in users:
-        if not db.was_sent(u["chat_id"], key):
-            db.mark_sent(u["chat_id"], key, day)
+        k = f"{u['id']}|{key}"
+        if not db.was_sent(u["chat_id"], k):
+            db.mark_sent(u["chat_id"], k, day)
             await safe_send(ctx, u["chat_id"], text)
 
 
@@ -467,11 +560,10 @@ def build_app(persistence=None) -> Application:
     app = builder.build()
 
     text = filters.TEXT & ~filters.COMMAND
-    menu = filters.Text([BTN_SCHEDULE, BTN_ADDRESS, BTN_MUTE, BTN_UNMUTE])
+    menu = filters.Text([BTN_SCHEDULE, BTN_ADDRESS, BTN_MUTE, BTN_UNMUTE, OLD_ADDRESS, OLD_MUTE, OLD_UNMUTE])
     conv = ConversationHandler(
         entry_points=[CommandHandler("start", start),
-                      CommandHandler("address", start_new),
-                      MessageHandler(filters.Text([BTN_ADDRESS]), start_new)],
+                      CallbackQueryHandler(start_new, pattern=r"^add$")],
         states={
             CITY: [MessageHandler(text & ~menu, got_city),
                    CallbackQueryHandler(picked_city, pattern=r"^city:\d+$")],
@@ -480,7 +572,8 @@ def build_app(persistence=None) -> Application:
             HOUSE: [MessageHandler(text & ~menu, got_house),
                     CallbackQueryHandler(picked_house, pattern=r"^house:\d+$")],
         },
-        fallbacks=[CommandHandler("cancel", cancel)],
+        fallbacks=[CommandHandler("cancel", cancel),
+                   MessageHandler(menu, cancel_to_menu)],
         allow_reentry=True,
         name="address",
         persistent=persistence is not None,
@@ -488,10 +581,13 @@ def build_app(persistence=None) -> Application:
     app.add_handler(conv)
     app.add_handler(CommandHandler("grafik", show_schedule))
     app.add_handler(MessageHandler(filters.Text([BTN_SCHEDULE]), show_schedule))
+    app.add_handler(CommandHandler("address", show_addresses))
+    app.add_handler(MessageHandler(filters.Text([BTN_ADDRESS, OLD_ADDRESS]), show_addresses))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(show:(\d+|all)|del:\d+|delok:\d+|delno)$"))
     app.add_handler(CommandHandler("stop", mute))
-    app.add_handler(MessageHandler(filters.Text([BTN_MUTE]), mute))
+    app.add_handler(MessageHandler(filters.Text([BTN_MUTE, OLD_MUTE]), mute))
     app.add_handler(CommandHandler("resume", unmute))
-    app.add_handler(MessageHandler(filters.Text([BTN_UNMUTE]), unmute))
+    app.add_handler(MessageHandler(filters.Text([BTN_UNMUTE, OLD_UNMUTE]), unmute))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_error_handler(on_error)
     return app
@@ -508,9 +604,17 @@ def main() -> None:
 
 
 async def start_new(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    """Змінити адресу (той самий діалог, але без перевірки «вже підписані»)."""
+    """Додати нову адресу (з inline-кнопки «➕ Додати адресу»)."""
     ctx.user_data.clear()
-    await update.message.reply_text("🏙 Напишіть назву вашого населеного пункту:")
+    chat_id = update.effective_chat.id
+    if update.callback_query:
+        await update.callback_query.answer()
+    if len(db.subs(chat_id)) >= MAX_ADDRESSES:
+        await ctx.bot.send_message(chat_id, f"⚠️ Можна зберегти не більше {MAX_ADDRESSES} адрес. "
+                                            "Спершу видаліть зайву.")
+        return ConversationHandler.END
+    await ctx.bot.send_message(chat_id, "🏙 Напишіть назву населеного пункту нової адреси "
+                                        "(або /cancel):")
     return CITY
 
 
