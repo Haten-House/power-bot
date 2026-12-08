@@ -26,6 +26,14 @@ log = logging.getLogger("run_once")
 RUN_SECONDS = int(float(os.environ.get("RUN_MINUTES", "8")) * 60)
 
 
+async def guarded(coro, name: str) -> None:
+    """Помилка у фоновому завданні не повинна зупиняти бота."""
+    try:
+        await coro
+    except Exception:
+        log.exception("Помилка у %s", name)
+
+
 class JobCtx:
     """Мінімальний контекст для poll_job/remind_job (їм потрібен лише .bot)."""
 
@@ -42,14 +50,16 @@ async def main() -> None:
         ctx = JobCtx(app.bot)
         next_remind = 0.0
         next_poll = 0.0
+        poll_task = remind_task = None
         while time.monotonic() < deadline:
             now = time.monotonic()
-            if now >= next_poll:
-                await bot.poll_job(ctx)
-                next_poll = time.monotonic() + bot.CHECK_INTERVAL_MIN * 60
-            if now >= next_remind:
-                await bot.remind_job(ctx)
-                next_remind = time.monotonic() + 60
+            # перевірка сайту й нагадування йдуть у фоні — бот тим часом відповідає на повідомлення
+            if now >= next_poll and (poll_task is None or poll_task.done()):
+                poll_task = asyncio.create_task(guarded(bot.poll_job(ctx), "poll_job"))
+                next_poll = now + bot.CHECK_INTERVAL_MIN * 60
+            if now >= next_remind and (remind_task is None or remind_task.done()):
+                remind_task = asyncio.create_task(guarded(bot.remind_job(ctx), "remind_job"))
+                next_remind = now + 60
 
             wait = int(min(next_remind, next_poll, deadline) - time.monotonic())
             wait = max(1, min(25, wait))
@@ -67,6 +77,10 @@ async def main() -> None:
             if updates:
                 await app.update_persistence()
 
+        # даємо фоновим завданням (напр. розсилці) завершитися, перш ніж зберегти стан
+        pending = [t for t in (poll_task, remind_task) if t and not t.done()]
+        if pending:
+            await asyncio.wait(pending, timeout=600)
         if offset is not None:  # підтверджуємо Telegram, що все оброблено
             await app.bot.get_updates(offset=offset, timeout=0)
         await app.update_persistence()
