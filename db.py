@@ -71,6 +71,8 @@ class DB:
         if "joined" not in cols:
             self.c.execute("ALTER TABLE accounts ADD COLUMN joined TEXT NOT NULL DEFAULT ''")
             self.c.execute("ALTER TABLE accounts ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+        if "night" not in [r[1] for r in self.c.execute("PRAGMA table_info(accounts)")]:
+            self.c.execute("ALTER TABLE accounts ADD COLUMN night INTEGER NOT NULL DEFAULT 1")
         # власник бота — найперший користувач (той, хто його створив і запустив першим)
         if not self.c.execute("SELECT 1 FROM meta WHERE key='admin'").fetchone():
             first = self.c.execute("SELECT chat_id FROM accounts ORDER BY rowid LIMIT 1").fetchone()
@@ -140,6 +142,16 @@ class DB:
     def set_active(self, chat_id: int, active: bool) -> None:
         self.c.execute("INSERT INTO accounts(chat_id, active) VALUES(?,?) "
                        "ON CONFLICT(chat_id) DO UPDATE SET active=excluded.active", (chat_id, int(active)))
+        self.c.commit()
+
+    def night_mode(self, chat_id: int) -> bool:
+        """Нічний режим (беззвучні сповіщення вночі). За замовчуванням увімкнений."""
+        r = self.c.execute("SELECT night FROM accounts WHERE chat_id=?", (chat_id,)).fetchone()
+        return bool(r["night"]) if r else True
+
+    def set_night_mode(self, chat_id: int, on: bool) -> None:
+        self.c.execute("INSERT INTO accounts(chat_id, active, night) VALUES(?,1,?) "
+                       "ON CONFLICT(chat_id) DO UPDATE SET night=excluded.night", (chat_id, int(on)))
         self.c.commit()
 
     def subs(self, chat_id: int) -> list:
