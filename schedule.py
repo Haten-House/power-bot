@@ -115,46 +115,117 @@ def schedule_text(days: dict, address: str, group: str, now: datetime) -> str:
     return "\n\n".join(parts)
 
 
-def render_png(days: dict, address: str, group: str, now: datetime) -> bytes:
-    """Картинка: смужка доби на кожен день (зелене/червоне/жовте)."""
-    import matplotlib
+# ---------- картинка у стилі сайту poweron.toe.com.ua ----------
+_NAVY = (32, 22, 82)
+_GRAY = (179, 179, 179)
+_BORDER = (138, 138, 138)
+_YELLOW = (255, 224, 27)
+_TEXT = (17, 17, 17)
+_MUTED = (130, 130, 130)
+# блискавка в одиничному квадраті
+_BOLT = [(0.58, 0.0), (0.12, 0.58), (0.44, 0.58), (0.30, 1.0), (0.88, 0.38), (0.56, 0.38), (0.76, 0.0)]
 
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from matplotlib.patches import Patch
 
-    today = now.date()
-    shown = [d for d in sorted(days) if date.fromisoformat(d) >= today] or [str(today)]
-    colors = {ON: "#3fb950", OFF: "#e5534b", MAYBE: "#e3b341"}
+def _font(bold: bool, size: int):
+    import os
 
-    fig, axes = plt.subplots(len(shown), 1, figsize=(10, 1.55 * len(shown) + 1.0), squeeze=False)
-    fig.suptitle(f"{address}  •  черга {group}", fontsize=12, fontweight="bold", y=0.99)
-    for ax, d in zip(axes[:, 0], shown):
-        slots = norm_slots(days.get(d, {}))
-        for i, s in enumerate(slots):
-            ax.barh(0, 0.5, left=i * 0.5, height=0.8, color=colors.get(s, "#8b949e"),
-                    edgecolor="white", linewidth=0.6)
-        if date.fromisoformat(d) == today:
-            x = now.hour + now.minute / 60
-            ax.axvline(x, color="black", linewidth=2)
-        total = sum(minutes_between(a, b) for a, b in intervals({d: days.get(d, {})}, OFF))
-        ax.set_title(f"{day_title(d, today)}   —   без світла {fmt_dur(total) if total else '0 год'}",
-                     fontsize=11, loc="left")
-        ax.set_xlim(0, 24)
-        ax.set_ylim(-0.5, 0.5)
-        ax.set_yticks([])
-        ax.set_xticks(range(0, 25, 2))
-        ax.set_xticklabels([f"{h:02d}" for h in range(0, 25, 2)], fontsize=9)
-        for side in ("top", "right", "left"):
-            ax.spines[side].set_visible(False)
-    fig.legend(
-        handles=[Patch(color=colors[ON], label="світло є"),
-                 Patch(color=colors[OFF], label="відключення"),
-                 Patch(color=colors[MAYBE], label="можливе")],
-        loc="lower center", ncol=3, frameon=False, fontsize=9,
-    )
-    fig.tight_layout(rect=(0, 0.07, 1, 0.95))
+    from PIL import ImageFont
+
+    name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+    try:
+        import matplotlib
+
+        return ImageFont.truetype(os.path.join(matplotlib.get_data_path(), "fonts", "ttf", name), size)
+    except Exception:
+        for path in (f"/usr/share/fonts/truetype/dejavu/{name}", "C:/Windows/Fonts/arialbd.ttf"
+                     if bold else "C:/Windows/Fonts/arial.ttf"):
+            try:
+                return ImageFont.truetype(path, size)
+            except OSError:
+                continue
+        return ImageFont.load_default()
+
+
+def _bolt(draw, cx: float, cy: float, h: float, color) -> None:
+    w = h * 0.7
+    pts = [(cx - w / 2 + x * w, cy - h / 2 + y * h) for x, y in _BOLT]
+    draw.polygon(pts, fill=color)
+
+
+def _center_text(draw, cx: float, y: float, text: str, font, fill) -> None:
+    w = draw.textlength(text, font=font)
+    draw.text((cx - w / 2, y), text, font=font, fill=fill)
+
+
+def _fmt_created(created: str) -> str:
+    """'2026-12-08T11:45:12Z' -> '08.12.2026 11:45:12' (як показує сайт)."""
+    if len(created) < 19:
+        return ""
+    d, t = created[:10], created[11:19]
+    return f"{d[8:10]}.{d[5:7]}.{d[:4]} {t}"
+
+
+def render_day(day: str, times: dict, group: str, created: str = "") -> bytes:
+    """Одна картка: сітка 4×6 по годинах, як на сайті обленерго."""
+    from PIL import Image, ImageDraw
+
+    k = 2  # малюємо вдвічі більше і зменшуємо — для згладжування
+    W, pad = 820 * k, 40 * k
+    cols, cell_w, cell_h = 4, 160 * k, 78 * k
+    gap_x = (W - 2 * pad - cols * cell_w) // (cols - 1)
+    label_h, row_h = 82 * k, 200 * k
+    top = 190 * k
+    H = top + 6 * row_h + 20 * k
+
+    img = Image.new("RGB", (W, H), "white")
+    d = ImageDraw.Draw(img)
+    f_title, f_sub, f_time = _font(True, 40 * k), _font(False, 24 * k), _font(False, 31 * k)
+
+    dd = date.fromisoformat(day)
+    d.text((pad, 34 * k), f"{dd.strftime('%d.%m.%Y')}   Черга {group}", font=f_title, fill=_TEXT)
+    sub = _fmt_created(created)
+    if sub:
+        d.text((pad, 92 * k), f"Інформація станом на: {sub}", font=f_sub, fill=_MUTED)
+    offs = intervals({day: times}, OFF)
+    maybes = intervals({day: times}, MAYBE)
+    total = sum(minutes_between(a, b) for a, b in offs)
+    summary = f"Без світла: {fmt_dur(total)}" if total else "Відключень не заплановано"
+    if maybes:
+        summary += f"  (+ можливо {fmt_dur(sum(minutes_between(a, b) for a, b in maybes))})"
+    d.text((pad, (130 if sub else 92) * k), summary, font=f_sub, fill=_NAVY if total else (40, 140, 60))
+
+    slots = norm_slots(times)
+    color = {ON: (255, 255, 255), OFF: _NAVY, MAYBE: _GRAY}
+    for h in range(24):
+        r, c = divmod(h, cols)
+        x = pad + c * (cell_w + gap_x)
+        y = top + r * row_h
+        cx = x + cell_w / 2
+        _center_text(d, cx, y, f"{h:02d} : 00", f_time, _TEXT)
+        _center_text(d, cx, y + 38 * k, "23 : 59" if h == 23 else f"{h + 1:02d} : 00", f_time, _TEXT)
+        by = y + label_h
+        a, b = slots[2 * h], slots[2 * h + 1]
+        half = cell_w // 2
+        d.rectangle([x, by, x + half, by + cell_h], fill=color.get(a, _GRAY))
+        d.rectangle([x + half, by, x + cell_w, by + cell_h], fill=color.get(b, _GRAY))
+        d.rectangle([x, by, x + cell_w, by + cell_h], outline=_BORDER, width=2 * k)
+        cy = by + cell_h / 2
+        if a == b == ON:
+            _bolt(d, cx, cy, 50 * k, _YELLOW)
+        elif a == b == OFF:
+            _bolt(d, cx, cy, 50 * k, _GRAY)
+            d.line([(cx - 15 * k, cy - 20 * k), (cx + 15 * k, cy + 20 * k)], fill=_NAVY, width=7 * k)
+            d.line([(cx - 15 * k, cy - 20 * k), (cx + 15 * k, cy + 20 * k)], fill=_GRAY, width=3 * k)
+
+    img = img.resize((W // k, H // k), Image.LANCZOS)
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=130)
-    plt.close(fig)
+    img.save(buf, format="PNG", optimize=True)
     return buf.getvalue()
+
+
+def render_days(days: dict, group: str, now: datetime, created: dict | None = None) -> list:
+    """Картинки на сьогодні й завтра (лише ті дні, що опубліковані)."""
+    created = created or {}
+    today = now.date()
+    shown = [d for d in sorted(days) if date.fromisoformat(d) >= today]
+    return [render_day(d, days[d], group, created.get(d, "")) for d in shown]
