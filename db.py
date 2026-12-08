@@ -97,6 +97,15 @@ class DB:
         self.c.commit()
         return new
 
+    def meta_get(self, key: str, default: str = "") -> str:
+        r = self.c.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return r["value"] if r else default
+
+    def meta_set(self, key: str, value: str) -> None:
+        self.c.execute("INSERT INTO meta(key, value) VALUES(?,?) "
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+        self.c.commit()
+
     def is_admin(self, chat_id: int) -> bool:
         r = self.c.execute("SELECT value FROM meta WHERE key='admin'").fetchone()
         return bool(r) and r["value"] == str(chat_id)
