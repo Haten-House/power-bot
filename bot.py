@@ -62,6 +62,8 @@ BTN_ADDRESS = "🏠 Адреси"
 BTN_MUTE = "🔕 Вимкнути"
 BTN_UNMUTE = "🔔 Увімкнути"
 BTN_BROADCAST = "📢 Оголошення"  # лише у власника бота
+BTN_SETTINGS = "⚙️"
+SETTINGS_TEXTS = [BTN_SETTINGS, "⚙"]  # деякі клієнти надсилають шестерню без варіатора
 # написи кнопок із попередньої версії (у старих чатах вони ще можуть бути)
 OLD_ADDRESS, OLD_MUTE, OLD_UNMUTE = "🏠 Змінити адресу", "🔕 Вимкнути сповіщення", "🔔 Увімкнути сповіщення"
 
@@ -70,7 +72,7 @@ MAX_BUTTONS = 24
 
 
 def main_kb(active: bool = True, admin: bool = False) -> ReplyKeyboardMarkup:
-    rows = [[BTN_SCHEDULE, BTN_ADDRESS, BTN_MUTE if active else BTN_UNMUTE]]
+    rows = [[BTN_SCHEDULE, BTN_ADDRESS, BTN_MUTE if active else BTN_UNMUTE, BTN_SETTINGS]]
     if admin:
         rows.append([BTN_BROADCAST])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
@@ -246,15 +248,14 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     if db.subs(chat_id):
         await update.message.reply_text(
             "👋 Ваші адреси збережено. Графік — кнопка «📅 Графік», "
-            "додати або видалити адресу — «🏠 Адреси».",
+            "додати або видалити адресу — «🏠 Адреси», налаштування — «⚙️».",
             reply_markup=kb_for(chat_id),
         )
         return ConversationHandler.END
     await update.message.reply_text(
-        "👋 Я повідомлятиму за "
-        f"{REMIND_BEFORE_MIN} хв до вимкнення і до увімкнення світла за графіком "
-        "Тернопільобленерго, а також про будь-які зміни в графіку. "
-        f"Можна додати до {MAX_ADDRESSES} адрес.\n\n"
+        "👋 Я повідомлятиму перед вимкненням і увімкненням світла за графіком "
+        "Тернопільобленерго, про зміни в графіку, а також про планові й аварійні відключення "
+        f"саме на вашому будинку. Можна додати до {MAX_ADDRESSES} адрес.\n\n"
         "🏙 Напишіть назву вашого населеного пункту (напр. <b>Тернопіль</b>):",
         parse_mode=ParseMode.HTML,
     )
@@ -405,7 +406,7 @@ async def finish(update: Update, ctx: ContextTypes.DEFAULT_TYPE, house: dict) ->
             f"✅ Адресу додано:\n📍 {html.escape(address)}\n⚡ Черга <b>{html.escape(grp)}</b>\n\n"
             f"Нагадаю за {db.settings(chat_id)['remind_min']} хв до вимкнення та увімкнення, повідомлю, "
             "якщо графік зміниться, і про планові чи аварійні відключення саме на вашому будинку.\n"
-            "Час нагадувань і тиху ніч можна змінити: 🏠 Адреси → ⚙️ Налаштування.",
+            "Час нагадувань і тиху ніч можна змінити кнопкою ⚙️ внизу.",
             parse_mode=ParseMode.HTML, reply_markup=kb,
         )
     sub = db.sub(chat_id, sub_id)
@@ -435,6 +436,8 @@ async def cancel_to_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         await mute(update, ctx)
     elif t == BTN_BROADCAST:
         await update.message.reply_text("Натисніть «📢 Оголошення» ще раз.", reply_markup=kb_for(update.effective_chat.id))
+    elif t in SETTINGS_TEXTS:
+        await settings_cmd(update, ctx)
     else:
         await unmute(update, ctx)
     return ConversationHandler.END
@@ -1045,7 +1048,7 @@ def build_app(persistence=None) -> Application:
     app = builder.build()
 
     text = filters.TEXT & ~filters.COMMAND
-    menu = filters.Text([BTN_SCHEDULE, BTN_ADDRESS, BTN_MUTE, BTN_UNMUTE, BTN_BROADCAST,
+    menu = filters.Text([BTN_SCHEDULE, BTN_ADDRESS, BTN_MUTE, BTN_UNMUTE, BTN_BROADCAST, *SETTINGS_TEXTS,
                          OLD_ADDRESS, OLD_MUTE, OLD_UNMUTE])
     bc_conv = ConversationHandler(
         entry_points=[MessageHandler(filters.Text([BTN_BROADCAST]), bc_start)],
@@ -1090,6 +1093,7 @@ def build_app(persistence=None) -> Application:
     app.add_handler(CommandHandler("share", share_cmd))
     app.add_handler(CommandHandler("night", settings_cmd))
     app.add_handler(CommandHandler("settings", settings_cmd))
+    app.add_handler(MessageHandler(filters.Text(SETTINGS_TEXTS), settings_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_error_handler(on_error)
     return app
