@@ -635,12 +635,17 @@ async def poll_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """Раз на CHECK_INTERVAL_MIN хв перевіряє, чи не змінився графік."""
     now = datetime.now(TZ)
     db.cleanup(str(now.date() - timedelta(days=1)))
+    ok = failed = 0
+    last_err = ""
     for key, users in users_by_addr().items():
         u0 = users[0]
         try:
             changes = await refresh_addr(u0["city_id"], u0["street_id"], u0["building"], u0["grp"])
+            ok += 1
         except ToeApiError as e:
             log.warning("poll %s: %s", key, e)
+            failed += 1
+            last_err = str(e)
             continue
         if changes:
             header = "\n".join(
@@ -657,7 +662,56 @@ async def poll_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 if ids and len(ids) == len(photos) and photos and isinstance(photos[0], bytes):
                     photos = ids
         await asyncio.sleep(1)  # не навантажуємо сайт обленерго
+    await site_health(ctx.bot, ok, failed, last_err)
     await update_live_counter(ctx.bot)
+
+
+# ---------- сповіщення власнику про збої ----------
+SITE_DOWN_ALERT_MIN = 30
+
+
+async def alert_admin(bot, text: str, key: str = "", every_min: int = 0) -> None:
+    """Повідомлення лише власнику бота. key + every_min — не частіше ніж раз на every_min хвилин."""
+    admin = db.meta_get("admin")
+    if not admin:
+        return
+    if key and every_min:
+        last = db.meta_get(f"alert_{key}")
+        now_ts = time.time()
+        if last and now_ts - float(last) < every_min * 60:
+            return
+        db.meta_set(f"alert_{key}", str(now_ts))
+    try:
+        await bot.send_message(int(admin), text, parse_mode=ParseMode.HTML)
+    except Exception as e:  # сповіщення власнику не повинно ламати бота
+        log.warning("alert_admin: %s", e)
+
+
+async def site_health(bot, ok: int, failed: int, last_err: str) -> None:
+    """Сайт обленерго не відповідає довше SITE_DOWN_ALERT_MIN хв — попередити; ожив — сказати."""
+    if not ok and not failed:
+        return
+    now = datetime.now(TZ)
+    down_since = db.meta_get("site_down_since")
+    if failed and not ok:
+        if not down_since:
+            db.meta_set("site_down_since", now.isoformat())
+            return
+        since = datetime.fromisoformat(down_since)
+        if now - since >= timedelta(minutes=SITE_DOWN_ALERT_MIN) and not db.meta_get("site_down_alerted"):
+            db.meta_set("site_down_alerted", "1")
+            await alert_admin(bot, f"⚠️ <b>Сайт обленерго не відповідає</b> з {since.strftime('%H:%M')} "
+                                   f"({fmt_dur(minutes_between(since, now))}).\n"
+                                   "Користувачі бачать останній збережений графік.\n"
+                                   f"<code>{html.escape(last_err[:200])}</code>")
+    elif ok:
+        if db.meta_get("site_down_alerted"):
+            since = datetime.fromisoformat(down_since) if down_since else now
+            await alert_admin(bot, f"✅ Сайт обленерго знову відповідає (не працював "
+                                   f"{fmt_dur(minutes_between(since, now))}).")
+        if down_since:
+            db.meta_set("site_down_since", "")
+            db.meta_set("site_down_alerted", "")
 
 
 async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -714,6 +768,10 @@ async def remind(ctx, users, key: str, day: str, text: str) -> None:
 
 async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     log.exception("Помилка обробки", exc_info=ctx.error)
+    err = ctx.error
+    await alert_admin(ctx.bot, "⚠️ <b>Помилка в боті</b> під час відповіді користувачу:\n"
+                               f"<code>{html.escape(type(err).__name__ + ': ' + str(err))[:300]}</code>",
+                      key="err_handler", every_min=60)
 
 
 async def post_shutdown(app: Application) -> None:
