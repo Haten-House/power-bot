@@ -177,7 +177,8 @@ async def refresh_addr(city_id: int, street_id: int, building: str, grp: str) ->
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     chat_id = update.effective_chat.id
     source = re.sub(r"[^A-Za-z0-9_-]", "", ctx.args[0]) if getattr(ctx, "args", None) else ""
-    db.register(chat_id, str(datetime.now(TZ).date()), source)
+    if db.register(chat_id, str(datetime.now(TZ).date()), source):
+        await update_live_counter(ctx.bot)
     if db.subs(chat_id):
         await update.message.reply_text(
             "👋 Ваші адреси збережено. Графік — кнопка «📅 Графік», "
@@ -482,11 +483,47 @@ async def share_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def update_live_counter(bot) -> None:
+    """Закріплене повідомлення з кількістю користувачів — лише в чаті власника бота."""
+    admin = db.meta_get("admin")
+    if not admin:
+        return
+    now = datetime.now(TZ)
+    st = db.stats(str(now.date()), str(now.date() - timedelta(days=7)))
+    text = (f"📊 Користувачів: <b>{st['users']}</b> · з адресою: <b>{st['with_addr']}</b> · "
+            f"нових сьогодні: <b>+{st['today']}</b>\n"
+            f"<i>Оновлюється автоматично · станом на {now.strftime('%d.%m %H:%M')} · докладніше: /stats</i>")
+    key = text.split("\n")[0]
+    if key == db.meta_get("live_key"):
+        return
+    msg_id = db.meta_get("live_msg")
+    try:
+        if msg_id:
+            try:
+                await bot.edit_message_text(text, chat_id=int(admin), message_id=int(msg_id),
+                                            parse_mode=ParseMode.HTML)
+                db.meta_set("live_key", key)
+                return
+            except TelegramError as e:
+                if "not modified" in str(e).lower():
+                    db.meta_set("live_key", key)
+                    return
+                log.info("Лічильник: створюю нове повідомлення (%s)", e)
+        m = await bot.send_message(int(admin), text, parse_mode=ParseMode.HTML, disable_notification=True)
+        await bot.pin_chat_message(int(admin), m.message_id, disable_notification=True)
+        db.meta_set("live_msg", str(m.message_id))
+        db.meta_set("live_key", key)
+    except Exception as e:  # лічильник не повинен ламати основні команди
+        log.warning("Лічильник користувачів: %s", e)
+
+
 async def stats_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """Статистика — лише для власника бота."""
     chat_id = update.effective_chat.id
     if not db.is_admin(chat_id):
         return
+    db.meta_set("live_key", "")  # заодно оновити/відновити закріплений лічильник
+    await update_live_counter(ctx.bot)
     today = datetime.now(TZ).date()
     st = db.stats(str(today), str(today - timedelta(days=7)))
     lines = [
@@ -536,6 +573,7 @@ async def poll_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
             for u in users:
                 await send_schedule(ctx, u, header)
         await asyncio.sleep(1)  # не навантажуємо сайт обленерго
+    await update_live_counter(ctx.bot)
 
 
 async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
