@@ -2,7 +2,7 @@ name: Power outage bot
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # кожні 10 хв (GitHub може запускати із запізненням)
+    - cron: "*/10 * * * *"   # запасний варіант: якщо ланцюжок запусків обірветься
   workflow_dispatch:          # кнопка «Run workflow» для ручного запуску
 
 # одночасно працює лише один запуск, наступний чекає в черзі
@@ -17,7 +17,7 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
@@ -48,7 +48,7 @@ jobs:
       - name: Запустити бота
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          RUN_MINUTES: "8"
+          RUN_MINUTES: "25"
           CHECK_INTERVAL_MIN: "10"
           REMIND_BEFORE_MIN: "30"
           REMIND_SLACK_MIN: "10"
@@ -75,3 +75,9 @@ jobs:
           gh cache list --repo "$GITHUB_REPOSITORY" --key state- --sort created_at --order desc \
             --limit 100 --json id -q '.[5:][].id' | xargs -r -n1 gh cache delete --repo "$GITHUB_REPOSITORY" || true
           gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/bot.yml/enable" || true
+
+      - name: Запустити наступний запуск (бот працює без перерв)
+        if: ${{ !cancelled() }}   # щоб зупинити бота — скасуйте запуск у вкладці Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run bot.yml --repo "$GITHUB_REPOSITORY" --ref main
