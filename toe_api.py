@@ -153,3 +153,48 @@ class ToeApi:
                 continue
             result[day] = {"times": gd["times"], "created": str(m.get("dateCreate") or "")}
         return result
+
+    # ---------- планові роботи та аварійні відключення ----------
+    @staticmethod
+    def _event(m: dict, kind: str) -> Optional[dict]:
+        """Подія (планові роботи / аварія) у спрощеному вигляді. Час на сайті — київський,
+        хоча позначений як +00:00 (так само, як «станом на» у графіку), тому беремо його як є."""
+        try:
+            start = str(m.get("dateEvent") or "")[:16]
+            end = str(m.get("datePlanIn") or "")[:16]
+            if len(start) < 16:
+                return None
+            return {
+                "id": f"{kind}:{m.get('id')}",
+                "kind": kind,
+                "city_id": int((m.get("city") or {}).get("id") or 0),
+                "street_id": int((m.get("street") or {}).get("id") or 0),
+                "buildings": str(m.get("buildingNames") or ""),
+                "start": start,
+                "end": end if len(end) == 16 else "",
+                "comment": str(m.get("koment") or "").strip(),
+            }
+        except (TypeError, ValueError, AttributeError):
+            return None
+
+    async def planned(self, city_id: int, street_id: int, days: int = 7) -> list:
+        """Планові роботи на вулиці на найближчі days днів."""
+        today = datetime.now(TZ).date()
+        data = await self._get("/pw_accident_planeds", {
+            "page": 1, "city.id": city_id, "street.id": street_id,
+            "datePlanIn[after]": str(today), "datePlanIn[before]": str(today + timedelta(days=days)),
+        })
+        return [e for e in (self._event(m, "plan") for m in _members(data)) if e]
+
+    async def accidents(self, max_pages: int = 5) -> list:
+        """Аварійні відключення по всій області за сьогодні (зазвичай їх небагато)."""
+        today = str(datetime.now(TZ).date())
+        out = []
+        for page in range(1, max_pages + 1):
+            data = await self._get("/pw_accident_histories", {"page": page, "dateFilter": today})
+            items = _members(data)
+            out += [e for e in (self._event(m, "acc") for m in items) if e]
+            total = data.get("hydra:totalItems", 0) if isinstance(data, dict) else 0
+            if not items or len(out) >= total:
+                break
+        return out
