@@ -7,6 +7,7 @@ import html
 import logging
 import os
 import re
+import time
 import warnings
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -15,7 +16,7 @@ from urllib.parse import quote
 from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, ReplyKeyboardMarkup,
                       Update)
 from telegram.constants import ParseMode
-from telegram.error import Forbidden, TelegramError
+from telegram.error import Forbidden, RetryAfter, TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           ConversationHandler, MessageHandler, filters)
 from telegram.warnings import PTBUserWarning
@@ -115,34 +116,74 @@ def otg_name(city: dict) -> str:
 
 
 # ---------- надсилання ----------
-async def safe_send(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str,
-                    photos: list | None = None, reply_markup=None) -> None:
-    """Текст + 0, 1 або кілька картинок (кілька — одним альбомом)."""
-    photos = photos or []
-    try:
-        if len(photos) == 1 and len(text) <= 1024:
-            await ctx.bot.send_photo(chat_id, photos[0], caption=text, parse_mode=ParseMode.HTML,
+# Telegram дозволяє ботам ~30 повідомлень за секунду — розсилаємо трохи повільніше
+_SEND_GAP = 0.04
+_last_send = 0.0
+
+
+async def _throttle() -> None:
+    global _last_send
+    wait = _last_send + _SEND_GAP - time.monotonic()
+    if wait > 0:
+        await asyncio.sleep(wait)
+    _last_send = time.monotonic()
+
+
+async def _send(ctx, chat_id: int, text: str, photos: list, reply_markup) -> list:
+    ids = []
+    await _throttle()
+    if len(photos) == 1 and len(text) <= 1024:
+        m = await ctx.bot.send_photo(chat_id, photos[0], caption=text, parse_mode=ParseMode.HTML,
                                      reply_markup=reply_markup)
-            return
-        if len(photos) == 1:
-            await ctx.bot.send_photo(chat_id, photos[0])
-        elif photos:
-            await ctx.bot.send_media_group(chat_id, [InputMediaPhoto(p) for p in photos[:10]])
-        await ctx.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
-    except Forbidden:
-        log.info("Користувач %s заблокував бота — вимикаю", chat_id)
-        db.set_active(chat_id, False)
-    except TelegramError as e:
-        log.warning("Не вдалося надіслати %s: %s", chat_id, e)
+        return [m.photo[-1].file_id] if getattr(m, "photo", None) else []
+    if len(photos) == 1:
+        m = await ctx.bot.send_photo(chat_id, photos[0])
+        ids = [m.photo[-1].file_id] if getattr(m, "photo", None) else []
+        await _throttle()
+    elif photos:
+        ms = await ctx.bot.send_media_group(chat_id, [InputMediaPhoto(p) for p in photos[:10]])
+        ids = [m.photo[-1].file_id for m in (ms or []) if getattr(m, "photo", None)]
+        await _throttle()
+    await ctx.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+    return ids
 
 
-async def send_schedule(ctx: ContextTypes.DEFAULT_TYPE, sub, header: str = "") -> None:
+async def safe_send(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str,
+                    photos: list | None = None, reply_markup=None) -> list:
+    """Текст + 0, 1 або кілька картинок (кілька — одним альбомом).
+
+    Картинка — це байти PNG або file_id уже надісланої картинки. Повертає file_id надісланих
+    картинок, щоб наступним користувачам не завантажувати ту саму картинку знову.
+    """
+    photos = photos or []
+    for _ in range(3):
+        try:
+            return await _send(ctx, chat_id, text, photos, reply_markup)
+        except RetryAfter as e:
+            ra = e.retry_after
+            delay = ra.total_seconds() if hasattr(ra, "total_seconds") else float(ra)
+            log.info("Ліміт Telegram — чекаю %.0f с", delay)
+            await asyncio.sleep(delay + 1)
+        except Forbidden:
+            log.info("Користувач %s заблокував бота — вимикаю", chat_id)
+            db.set_active(chat_id, False)
+            return []
+        except TelegramError as e:
+            log.warning("Не вдалося надіслати %s: %s", chat_id, e)
+            return []
+    return []
+
+
+async def send_schedule(ctx: ContextTypes.DEFAULT_TYPE, sub, header: str = "",
+                        photos: list | None = None) -> list:
+    """Графік для адреси. photos — уже готові картинки (щоб не малювати їх для кожного заново)."""
     key = db.key_of(sub)
     days = db.get_days(key)
     now = datetime.now(TZ)
     text = (header + "\n\n" if header else "") + schedule_text(days, sub["address"], sub["grp"], now)
-    pngs = await asyncio.to_thread(render_days, days, sub["grp"], now, db.get_created(key))
-    await safe_send(ctx, sub["chat_id"], text, pngs, main_kb(db.is_active(sub["chat_id"])))
+    if photos is None:
+        photos = await asyncio.to_thread(render_days, days, sub["grp"], now, db.get_created(key))
+    return await safe_send(ctx, sub["chat_id"], text, photos, main_kb(db.is_active(sub["chat_id"])))
 
 
 def short_label(sub) -> str:
@@ -155,7 +196,7 @@ def short_label(sub) -> str:
 
 async def refresh_addr(city_id: int, street_id: int, building: str, grp: str) -> list:
     """Тягне графік із сайту, зберігає. Повертає [(day, 'new'|'changed')] — що змінилося."""
-    key = db.addr_key(city_id, street_id, building, grp)
+    key = db.group_key(grp)
     fresh = await api.schedule(city_id, street_id, building, grp)
     first = not db.has_addr(key)
     old = db.get_hashes(key)
@@ -546,6 +587,7 @@ async def stats_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 # ---------- фонові завдання ----------
 def users_by_addr() -> dict:
+    """Активні адреси, згруповані по черзі (графік у всіх адрес однієї черги однаковий)."""
     groups = defaultdict(list)
     for s in db.active_subs():
         groups[db.key_of(s)].append(s)
@@ -569,9 +611,14 @@ async def poll_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 + html.escape(day_title(day, now.date())) + "</b>"
                 for day, kind in changes
             )
-            log.info("Зміни для %s: %s", key, changes)
+            log.info("Зміни для %s: %s — розсилаю %s користувачам", key, changes, len(users))
+            # одна картинка на чергу: малюємо раз, завантажуємо раз, далі шлемо за file_id
+            photos = await asyncio.to_thread(render_days, db.get_days(key), users[0]["grp"],
+                                             datetime.now(TZ), db.get_created(key))
             for u in users:
-                await send_schedule(ctx, u, header)
+                ids = await send_schedule(ctx, u, header, photos)
+                if ids and len(ids) == len(photos) and photos and isinstance(photos[0], bytes):
+                    photos = ids
         await asyncio.sleep(1)  # не навантажуємо сайт обленерго
     await update_live_counter(ctx.bot)
 
@@ -586,8 +633,6 @@ async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
         maybes = intervals(days, MAYBE)
         for idx, (st, en) in enumerate(offs):
             dur = fmt_dur(minutes_between(st, en))
-            u0 = users[0]
-            addr = f"📍 {html.escape(u0['address'])} (черга {html.escape(u0['grp'])})"
             # «10» перед відключенням = світло можуть вимкнути вже тоді
             early = next((a for a, b in maybes if b == st), None)
             late = next((b for a, b in maybes if a == en), None)
@@ -602,7 +647,7 @@ async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 if early or late:
                     text += f"🟡 Можливо {fmt_range(early or st, late or en)}\n"
                 text += (f"⏱ Тривалість: <b>{dur}</b>\n"
-                         f"📊 Загалом за {st.strftime('%d.%m')}: {fmt_dur(day_total)} без світла\n\n{addr}")
+                         f"📊 Загалом за {st.strftime('%d.%m')}: {fmt_dur(day_total)} без світла")
                 await remind(ctx, users, f"off|{st.isoformat()}", str(st.date()), text)
             if now < en <= now + lead:
                 mins = max(1, round((en - now).total_seconds() / 60))
@@ -618,7 +663,7 @@ async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                     text += "ℹ️ Графік на наступну добу ще не опубліковано"
                 else:
                     text += "✅ Більше відключень за графіком немає"
-                await remind(ctx, users, f"on|{en.isoformat()}", str(st.date()), text + f"\n\n{addr}")
+                await remind(ctx, users, f"on|{en.isoformat()}", str(st.date()), text)
 
 
 async def remind(ctx, users, key: str, day: str, text: str) -> None:
@@ -626,7 +671,8 @@ async def remind(ctx, users, key: str, day: str, text: str) -> None:
         k = f"{u['id']}|{key}"
         if not db.was_sent(u["chat_id"], k):
             db.mark_sent(u["chat_id"], k, day)
-            await safe_send(ctx, u["chat_id"], text)
+            addr = f"📍 {html.escape(u['address'])} (черга {html.escape(u['grp'])})"
+            await safe_send(ctx, u["chat_id"], f"{text}\n\n{addr}")
 
 
 async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
