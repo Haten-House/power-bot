@@ -61,6 +61,7 @@ BTN_SCHEDULE = "📅 Графік"
 BTN_ADDRESS = "🏠 Адреси"
 BTN_MUTE = "🔕 Вимкнути"
 BTN_UNMUTE = "🔔 Увімкнути"
+BTN_BROADCAST = "📢 Оголошення"  # лише у власника бота
 # написи кнопок із попередньої версії (у старих чатах вони ще можуть бути)
 OLD_ADDRESS, OLD_MUTE, OLD_UNMUTE = "🏠 Змінити адресу", "🔕 Вимкнути сповіщення", "🔔 Увімкнути сповіщення"
 
@@ -68,11 +69,16 @@ CITY, STREET, HOUSE = range(3)
 MAX_BUTTONS = 24
 
 
-def main_kb(active: bool = True) -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        [[BTN_SCHEDULE, BTN_ADDRESS, BTN_MUTE if active else BTN_UNMUTE]],
-        resize_keyboard=True,
-    )
+def main_kb(active: bool = True, admin: bool = False) -> ReplyKeyboardMarkup:
+    rows = [[BTN_SCHEDULE, BTN_ADDRESS, BTN_MUTE if active else BTN_UNMUTE]]
+    if admin:
+        rows.append([BTN_BROADCAST])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+
+def kb_for(chat_id: int, active: bool | None = None) -> ReplyKeyboardMarkup:
+    """Нижні кнопки для конкретної людини (у власника — ще й «📢 Оголошення»)."""
+    return main_kb(db.is_active(chat_id) if active is None else active, db.is_admin(chat_id))
 
 
 # ---------- нормалізація тексту для пошуку ----------
@@ -131,14 +137,15 @@ async def _throttle() -> None:
     _last_send = time.monotonic()
 
 
-def is_night(now: datetime | None = None) -> bool:
+def is_night(now: datetime | None = None, wake: int = NIGHT_TO) -> bool:
     h = (now or datetime.now(TZ)).hour
-    return h >= NIGHT_FROM or h < NIGHT_TO
+    return h >= NIGHT_FROM or h < wake
 
 
 def quiet_for(chat_id: int) -> bool:
-    """Чи слати фонове сповіщення цій людині беззвучно (ніч + увімкнений нічний режим)."""
-    return is_night() and db.night_mode(chat_id)
+    """Чи слати фонове сповіщення цій людині беззвучно (з 22:00 до обраної години пробудження)."""
+    wake = db.settings(chat_id)["wake"]
+    return wake > 0 and is_night(wake=wake)
 
 
 async def _send(ctx, chat_id: int, text: str, photos: list, reply_markup, silent: bool = False) -> list:
@@ -194,9 +201,12 @@ async def send_schedule(ctx: ContextTypes.DEFAULT_TYPE, sub, header: str = "",
     days = db.get_days(key)
     now = datetime.now(TZ)
     text = (header + "\n\n" if header else "") + schedule_text(days, sub["address"], sub["grp"], now)
+    extra = events_lines(sub, now)
+    if extra:
+        text += "\n\n" + "\n".join(extra)
     if photos is None:
         photos = await asyncio.to_thread(render_days, days, sub["grp"], now, db.get_created(key))
-    return await safe_send(ctx, sub["chat_id"], text, photos, main_kb(db.is_active(sub["chat_id"])), silent)
+    return await safe_send(ctx, sub["chat_id"], text, photos, kb_for(sub["chat_id"]), silent)
 
 
 def short_label(sub) -> str:
@@ -237,7 +247,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         await update.message.reply_text(
             "👋 Ваші адреси збережено. Графік — кнопка «📅 Графік», "
             "додати або видалити адресу — «🏠 Адреси».",
-            reply_markup=main_kb(db.is_active(chat_id)),
+            reply_markup=kb_for(chat_id),
         )
         return ConversationHandler.END
     await update.message.reply_text(
@@ -382,19 +392,21 @@ async def finish(update: Update, ctx: ContextTypes.DEFAULT_TYPE, house: dict) ->
     sub_id, why = db.add_sub(chat_id, city["id"], street["id"], building, grp, address)
     ctx.user_data.clear()
     active = db.is_active(chat_id)
+    kb = kb_for(chat_id, active)
     if why == "limit":
         await ctx.bot.send_message(chat_id, f"⚠️ Можна зберегти не більше {MAX_ADDRESSES} адрес. "
-                                            "Видаліть зайву в «🏠 Адреси».", reply_markup=main_kb(active))
+                                            "Видаліть зайву в «🏠 Адреси».", reply_markup=kb)
         return ConversationHandler.END
     if why == "dup":
-        await ctx.bot.send_message(chat_id, "ℹ️ Ця адреса вже є у вашому списку.", reply_markup=main_kb(active))
+        await ctx.bot.send_message(chat_id, "ℹ️ Ця адреса вже є у вашому списку.", reply_markup=kb)
     else:
         await ctx.bot.send_message(
             chat_id,
             f"✅ Адресу додано:\n📍 {html.escape(address)}\n⚡ Черга <b>{html.escape(grp)}</b>\n\n"
-            f"Нагадаю за {REMIND_BEFORE_MIN} хв до вимкнення та увімкнення і повідомлю, "
-            "якщо графік зміниться.",
-            parse_mode=ParseMode.HTML, reply_markup=main_kb(active),
+            f"Нагадаю за {db.settings(chat_id)['remind_min']} хв до вимкнення та увімкнення, повідомлю, "
+            "якщо графік зміниться, і про планові чи аварійні відключення саме на вашому будинку.\n"
+            "Час нагадувань і тиху ніч можна змінити: 🏠 Адреси → ⚙️ Налаштування.",
+            parse_mode=ParseMode.HTML, reply_markup=kb,
         )
     sub = db.sub(chat_id, sub_id)
     try:
@@ -407,7 +419,7 @@ async def finish(update: Update, ctx: ContextTypes.DEFAULT_TYPE, house: dict) ->
 
 async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     ctx.user_data.clear()
-    await update.message.reply_text("Скасовано.", reply_markup=main_kb(db.is_active(update.effective_chat.id)))
+    await update.message.reply_text("Скасовано.", reply_markup=kb_for(update.effective_chat.id))
     return ConversationHandler.END
 
 
@@ -421,6 +433,8 @@ async def cancel_to_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         await show_addresses(update, ctx)
     elif t in (BTN_MUTE, OLD_MUTE):
         await mute(update, ctx)
+    elif t == BTN_BROADCAST:
+        await update.message.reply_text("Натисніть «📢 Оголошення» ще раз.", reply_markup=kb_for(update.effective_chat.id))
     else:
         await unmute(update, ctx)
     return ConversationHandler.END
@@ -468,9 +482,7 @@ def addresses_view(chat_id: int, bot_username: str = "") -> tuple[str, InlineKey
              InlineKeyboardButton("🗑", callback_data=f"del:{s['id']}")] for s in subs]
     if len(subs) < MAX_ADDRESSES:
         rows.append([InlineKeyboardButton("➕ Додати адресу", callback_data="add")])
-    night = db.night_mode(chat_id)
-    rows.append([InlineKeyboardButton(
-        f"🌙 Нічний режим: {'увімкнено' if night else 'вимкнено'}", callback_data="night")])
+    rows.append([InlineKeyboardButton("⚙️ Налаштування", callback_data="set")])
     if bot_username:
         rows.append([share_button(bot_username)])
     return text, InlineKeyboardMarkup(rows)
@@ -486,12 +498,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     chat_id = update.effective_chat.id
     action, _, arg = q.data.partition(":")
-    if action == "night":
-        on = not db.night_mode(chat_id)
-        db.set_night_mode(chat_id, on)
-        await q.answer(NIGHT_ON_TEXT if on else NIGHT_OFF_TEXT, show_alert=True)
-        text, kb = addresses_view(chat_id, ctx.bot.username)
-        await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    if action in ("night", "set"):  # «night» — кнопка зі старих повідомлень
+        await on_settings(q, chat_id, arg, ctx)
         return
     if action == "show":
         subs = db.subs(chat_id) if arg == "all" else [s for s in [db.sub(chat_id, int(arg))] if s]
@@ -522,34 +530,77 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
-NIGHT_ON_TEXT = (f"🌙 Нічний режим увімкнено: з {NIGHT_FROM}:00 до {NIGHT_TO:02d}:00 сповіщення "
-                 "приходитимуть беззвучно.")
-NIGHT_OFF_TEXT = "🔔 Нічний режим вимкнено: сповіщення приходитимуть зі звуком і вночі."
+REMIND_CHOICES = (15, 30, 60)
+WAKE_CHOICES = (7, 8, 9)
 
 
-async def night_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    chat_id = update.effective_chat.id
-    on = not db.night_mode(chat_id)
-    db.set_night_mode(chat_id, on)
-    await update.message.reply_text(NIGHT_ON_TEXT if on else NIGHT_OFF_TEXT,
-                                    reply_markup=main_kb(db.is_active(chat_id)))
+def settings_view(chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    st = db.settings(chat_id)
+    wake, rm, summ = st["wake"], st["remind_min"], st["summary"]
+    quiet = f"з {NIGHT_FROM}:00 до {wake:02d}:00 сповіщення приходять без звуку" if wake else \
+        "сповіщення приходять зі звуком і вночі"
+    text = (
+        "⚙️ <b>Налаштування</b>\n\n"
+        f"🔔 <b>Нагадування</b> про вимкнення й увімкнення — за <b>{rm} хв</b>.\n"
+        f"🌙 <b>Тиха ніч</b>: {quiet}.\n"
+        f"☀️ <b>Ранкове зведення</b> — графік на день о "
+        f"{(wake or NIGHT_TO):02d}:00, завжди без звуку: <b>{'увімкнено' if summ else 'вимкнено'}</b>."
+    )
+    mark = lambda ok: " ✓" if ok else ""  # noqa: E731
+    rows = [
+        [InlineKeyboardButton(f"🔔 {m} хв{mark(m == rm)}", callback_data=f"set:r:{m}") for m in REMIND_CHOICES],
+        [InlineKeyboardButton(f"🌙 до {h:02d}:00{mark(h == wake)}", callback_data=f"set:n:{h}")
+         for h in WAKE_CHOICES] + [InlineKeyboardButton(f"🔊 вимк.{mark(wake == 0)}", callback_data="set:n:0")],
+        [InlineKeyboardButton(f"☀️ Ранкове зведення: {'увімкнено ✓' if summ else 'вимкнено'}",
+                              callback_data=f"set:s:{0 if summ else 1}")],
+        [InlineKeyboardButton("↩️ Назад до адрес", callback_data="set:back")],
+    ]
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def on_settings(q, chat_id: int, arg: str, ctx) -> None:
+    """set — відкрити; set:r:<хв>, set:n:<година|0>, set:s:<0|1> — змінити; set:back — назад."""
+    what, _, val = arg.partition(":")
+    if what == "back":
+        await q.answer()
+        text, kb = addresses_view(chat_id, ctx.bot.username)
+        await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+    field = {"r": "remind_min", "n": "night", "s": "summary"}.get(what)
+    allowed = {"r": REMIND_CHOICES, "n": (0,) + WAKE_CHOICES, "s": (0, 1)}.get(what, ())
+    if field and val.isdigit() and int(val) in allowed:
+        db.set_setting(chat_id, field, int(val))
+        await q.answer("Збережено ✓")
+    else:
+        await q.answer()
+    text, kb = settings_view(chat_id)
+    try:
+        await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except TelegramError as e:
+        if "not modified" not in str(e).lower():
+            raise
+
+
+async def settings_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    text, kb = settings_view(update.effective_chat.id)
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
 async def mute(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     db.set_active(update.effective_chat.id, False)
     await update.message.reply_text("🔕 Сповіщення вимкнено. Графік можна дивитися як і раніше.",
-                                    reply_markup=main_kb(False))
+                                    reply_markup=kb_for(update.effective_chat.id, False))
 
 
 async def unmute(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     db.set_active(update.effective_chat.id, True)
-    await update.message.reply_text("🔔 Сповіщення увімкнено.", reply_markup=main_kb(True))
+    await update.message.reply_text("🔔 Сповіщення увімкнено.", reply_markup=kb_for(update.effective_chat.id, True))
 
 
 async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "/start — почати\n/grafik — графік\n/address — мої адреси\n/share — поділитися ботом\n"
-        "/night — нічний режим (беззвучно з 22:00 до 07:00)\n"
+        "/settings — налаштування: час нагадувань, тиха ніч, ранкове зведення\n"
         "/stop — вимкнути сповіщення\n/resume — увімкнути знову\n/cancel — скасувати введення адреси"
     )
 
@@ -663,7 +714,199 @@ async def poll_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                     photos = ids
         await asyncio.sleep(1)  # не навантажуємо сайт обленерго
     await site_health(ctx.bot, ok, failed, last_err)
+    try:
+        await events_job(ctx)
+    except Exception as e:  # планові/аварійні — додаткова функція, не повинна ламати основну
+        log.warning("events_job: %s", e)
     await update_live_counter(ctx.bot)
+
+
+# ---------- планові роботи та аварійні відключення ----------
+PLANNED_EVERY_MIN = 60
+EVENT_ICON = {"plan": "🛠", "acc": "🚨"}
+
+
+def _ev_dt(v: str):
+    return datetime.fromisoformat(v).replace(tzinfo=TZ) if v else None
+
+
+def _ev_range(e, now: datetime) -> str:
+    st, en = _ev_dt(e["start"]), _ev_dt(e["end"])
+    day = "сьогодні" if st.date() == now.date() else "завтра" if st.date() == now.date() + timedelta(days=1) \
+        else f"{WEEKDAYS_SHORT[st.weekday()]} {st.strftime('%d.%m')}"
+    if not en:
+        return f"{day} з {st.strftime('%H:%M')}"
+    end = en.strftime("%H:%M") + ("" if en.date() == st.date() else f" ({en.strftime('%d.%m')})")
+    return f"{day} з {st.strftime('%H:%M')} до {end}"
+
+
+WEEKDAYS_SHORT = ["пн", "вт", "ср", "чт", "пт", "сб", "нд"]
+
+
+def sub_events(sub, now: datetime) -> list:
+    """Планові роботи й аварії саме для будинку цієї адреси, які ще не закінчились."""
+    mine = norm_house(sub["building"])
+    out = []
+    for e in db.street_events(sub["city_id"], sub["street_id"]):
+        if mine not in {norm_house(b) for b in e["buildings"].split(",") if b.strip()}:
+            continue
+        end = _ev_dt(e["end"]) or (_ev_dt(e["start"]) + timedelta(hours=12))
+        if end > now:
+            out.append(e)
+    return out
+
+
+def events_lines(sub, now: datetime) -> list:
+    lines = []
+    for e in sub_events(sub, now):
+        name = "Планові роботи" if e["kind"] == "plan" else "Аварійне відключення"
+        lines.append(f"{EVENT_ICON[e['kind']]} <b>{name}</b>: {_ev_range(e, now)}")
+    return lines
+
+
+async def events_job(ctx) -> None:
+    """Оновлює планові роботи (раз на годину) й аварії (щоразу) і повідомляє лише тих, кого це стосується."""
+    now = datetime.now(TZ)
+    streets = {(r["city_id"], r["street_id"]) for r in db.active_streets()}
+    if not streets:
+        return
+    last = db.meta_get("planned_at")
+    if not last or now - datetime.fromisoformat(last) >= timedelta(minutes=PLANNED_EVERY_MIN):
+        for city_id, street_id in sorted(streets):
+            try:
+                db.put_events(await api.planned(city_id, street_id))
+            except ToeApiError as e:
+                log.warning("planned %s/%s: %s", city_id, street_id, e)
+            await asyncio.sleep(0.5)
+        db.meta_set("planned_at", now.isoformat())
+    try:
+        # «Застосування ГПВ» — це звичайні погодинні відключення, про них бот і так повідомляє
+        db.put_events([e for e in await api.accidents()
+                       if (e["city_id"], e["street_id"]) in streets and "гпв" not in e["comment"].lower()])
+    except ToeApiError as e:
+        log.warning("accidents: %s", e)
+    for sub in db.active_subs():
+        for e in sub_events(sub, now):
+            k = f"{sub['id']}|{e['id']}|{e['start']}|{e['end']}"
+            if db.was_sent(sub["chat_id"], k):
+                continue
+            db.mark_sent(sub["chat_id"], k, (e["end"] or e["start"])[:10])
+            if e["kind"] == "plan":
+                head = "🛠 <b>Планові роботи за вашою адресою</b>"
+            else:
+                head = "🚨 <b>Аварійне відключення за вашою адресою</b>"
+            text = f"{head}\n\n⏱ {_ev_range(e, now).capitalize()}"
+            if e["kind"] == "acc" and e["end"]:
+                text += " (орієнтовно)"
+            if e["comment"]:
+                text += f"\n📝 {html.escape(e['comment'][:200])}"
+            text += f"\n\n📍 {html.escape(sub['address'])}"
+            await safe_send(ctx, sub["chat_id"], text, silent=quiet_for(sub["chat_id"]))
+
+
+# ---------- ранкове зведення ----------
+async def morning_job(ctx) -> None:
+    """О годині пробудження (або о 07:00) — графік на сьогодні по всіх адресах, завжди без звуку."""
+    now = datetime.now(TZ)
+    if now.hour >= 12:
+        return
+    today = str(now.date())
+    for acc in db.summary_accounts():
+        wake = 7 if acc["night"] in (0, 1) else acc["night"]
+        # лише в першу годину-дві після пробудження (новим користувачам опівдні «доброго ранку» не шлемо)
+        if not wake <= now.hour < wake + 2 or db.was_sent(acc["chat_id"], f"morning|{today}"):
+            continue
+        db.mark_sent(acc["chat_id"], f"morning|{today}", today)
+        parts = [f"☀️ <b>Доброго ранку! Графік на сьогодні, {now.strftime('%d.%m')}</b>"]
+        for sub in db.subs(acc["chat_id"]):
+            days = db.get_days(db.key_of(sub))
+            block = [f"📍 <b>{html.escape(short_label(sub))}</b> (черга {html.escape(sub['grp'])})"]
+            if today not in days:
+                block.append("ℹ️ Графік на сьогодні ще не опубліковано")
+            else:
+                offs = intervals({today: days[today]}, OFF)
+                if offs:
+                    total = sum(minutes_between(a, b) for a, b in offs)
+                    spans = ", ".join(fmt_range(a, b)[2:].replace(" до ", "–") for a, b in offs)
+                    block.append(f"🔴 {spans}\n⏱ Без світла: <b>{fmt_dur(total)}</b>")
+                else:
+                    block.append("🟢 Відключень не заплановано")
+            block += events_lines(sub, now)
+            parts.append("\n".join(block))
+        await safe_send(ctx, acc["chat_id"], "\n\n".join(parts), silent=True)
+
+
+# ---------- оголошення від власника ----------
+BC_WAIT, BC_CONFIRM = range(10, 12)
+BG_TASKS: set = set()  # фонові розсилки (run_once дочікується їх перед завершенням)
+
+
+async def bc_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    if not db.is_admin(update.effective_chat.id):
+        return ConversationHandler.END
+    await update.message.reply_text(
+        "📢 Надішліть текст оголошення (можна фото з підписом).\n"
+        f"Його отримають усі користувачі бота: {len(db.all_chats())}.\n\nСкасувати — /cancel")
+    return BC_WAIT
+
+
+async def bc_got(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    chat_id = update.effective_chat.id
+    ctx.user_data["bc"] = update.message.message_id
+    await update.message.reply_text("👇 Так виглядатиме оголошення:")
+    await ctx.bot.copy_message(chat_id, chat_id, update.message.message_id)
+    n = len(db.all_chats())
+    await update.message.reply_text(
+        "Надіслати?", reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton(f"✅ Надіслати всім ({n})", callback_data="bc:yes"),
+            InlineKeyboardButton("❌ Скасувати", callback_data="bc:no")]]))
+    return BC_CONFIRM
+
+
+async def bc_confirm(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    await q.answer()
+    mid = ctx.user_data.pop("bc", None)
+    if q.data != "bc:yes" or not mid:
+        await q.edit_message_text("Скасовано.")
+        return ConversationHandler.END
+    await q.edit_message_text("⏳ Розсилаю… Коли закінчу — напишу, скільки людей отримали.")
+    task = asyncio.create_task(broadcast(ctx.bot, update.effective_chat.id, mid))
+    BG_TASKS.add(task)
+    task.add_done_callback(BG_TASKS.discard)
+    return ConversationHandler.END
+
+
+async def broadcast(bot, from_chat: int, message_id: int) -> None:
+    ok = fail = 0
+    for chat in db.all_chats():
+        if chat == from_chat:
+            continue
+        for _ in range(3):
+            try:
+                await _throttle()
+                await bot.copy_message(chat, from_chat, message_id, disable_notification=quiet_for(chat))
+                ok += 1
+                break
+            except RetryAfter as e:
+                ra = e.retry_after
+                await asyncio.sleep((ra.total_seconds() if hasattr(ra, "total_seconds") else float(ra)) + 1)
+            except Forbidden:
+                db.set_active(chat, False)
+                fail += 1
+                break
+            except TelegramError as e:
+                log.warning("broadcast %s: %s", chat, e)
+                fail += 1
+                break
+    await alert_admin(bot, f"✅ Оголошення надіслано: отримали <b>{ok}</b>"
+                           + (f", не вдалося {fail} (заблокували бота тощо)" if fail else "") + ".")
+
+
+async def bc_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    ctx.user_data.pop("bc", None)
+    await update.message.reply_text("Скасовано.", reply_markup=kb_for(update.effective_chat.id))
+    return ConversationHandler.END
 
 
 # ---------- сповіщення власнику про збої ----------
@@ -717,7 +960,20 @@ async def site_health(bot, ok: int, failed: int, last_err: str) -> None:
 async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """Щохвилини: чи не настав час нагадати про вимкнення/увімкнення."""
     now = datetime.now(TZ)
-    lead = timedelta(minutes=REMIND_BEFORE_MIN + REMIND_SLACK_MIN)
+    slack = timedelta(minutes=REMIND_SLACK_MIN)
+    lead = timedelta(minutes=max(REMIND_CHOICES)) + slack
+    leads: dict = {}
+
+    def due(users: list, at: datetime) -> list:
+        """Ті, кому вже час нагадати: кожен обрав своє «за скільки хвилин»."""
+        out = []
+        for u in users:
+            if u["chat_id"] not in leads:
+                leads[u["chat_id"]] = timedelta(minutes=db.settings(u["chat_id"])["remind_min"]) + slack
+            if at <= now + leads[u["chat_id"]]:
+                out.append(u)
+        return out
+
     for key, users in users_by_addr().items():
         days = db.get_days(key)
         offs = intervals(days, OFF)
@@ -728,7 +984,7 @@ async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
             early = next((a for a, b in maybes if b == st), None)
             late = next((b for a, b in maybes if a == en), None)
             warn_at = early or st
-            if now < warn_at <= now + lead:
+            if now < warn_at <= now + lead and due(users, warn_at):
                 mins = max(1, round((warn_at - now).total_seconds() / 60))
                 d = str(st.date())
                 day_total = sum(minutes_between(a, b) for a, b in intervals({d: days.get(d, {})}, OFF))
@@ -739,8 +995,8 @@ async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                     text += f"🟡 Можливо {fmt_range(early or st, late or en)}\n"
                 text += (f"⏱ Тривалість: <b>{dur}</b>\n"
                          f"📊 Загалом за {st.strftime('%d.%m')}: {fmt_dur(day_total)} без світла")
-                await remind(ctx, users, f"off|{st.isoformat()}", str(st.date()), text)
-            if now < en <= now + lead:
+                await remind(ctx, due(users, warn_at), f"off|{st.isoformat()}", str(st.date()), text)
+            if now < en <= now + lead and due(users, en):
                 mins = max(1, round((en - now).total_seconds() / 60))
                 text = (f"💡 <b>Через {mins} хв увімкнуть світло</b> (о {en.strftime('%H:%M')})\n\n"
                         f"🔴 Не було світла {fmt_range(st, en)} — {dur}\n")
@@ -754,7 +1010,8 @@ async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                     text += "ℹ️ Графік на наступну добу ще не опубліковано"
                 else:
                     text += "✅ Більше відключень за графіком немає"
-                await remind(ctx, users, f"on|{en.isoformat()}", str(st.date()), text)
+                await remind(ctx, due(users, en), f"on|{en.isoformat()}", str(st.date()), text)
+    await morning_job(ctx)
 
 
 async def remind(ctx, users, key: str, day: str, text: str) -> None:
@@ -788,7 +1045,20 @@ def build_app(persistence=None) -> Application:
     app = builder.build()
 
     text = filters.TEXT & ~filters.COMMAND
-    menu = filters.Text([BTN_SCHEDULE, BTN_ADDRESS, BTN_MUTE, BTN_UNMUTE, OLD_ADDRESS, OLD_MUTE, OLD_UNMUTE])
+    menu = filters.Text([BTN_SCHEDULE, BTN_ADDRESS, BTN_MUTE, BTN_UNMUTE, BTN_BROADCAST,
+                         OLD_ADDRESS, OLD_MUTE, OLD_UNMUTE])
+    bc_conv = ConversationHandler(
+        entry_points=[MessageHandler(filters.Text([BTN_BROADCAST]), bc_start)],
+        states={
+            BC_WAIT: [MessageHandler(~filters.COMMAND & ~menu, bc_got)],
+            BC_CONFIRM: [CallbackQueryHandler(bc_confirm, pattern=r"^bc:(yes|no)$")],
+        },
+        fallbacks=[CommandHandler("cancel", bc_cancel), MessageHandler(menu, bc_cancel)],
+        allow_reentry=True,
+        name="broadcast",
+        persistent=persistence is not None,
+    )
+    app.add_handler(bc_conv)
     conv = ConversationHandler(
         entry_points=[CommandHandler("start", start),
                       CallbackQueryHandler(start_new, pattern=r"^add$")],
@@ -811,14 +1081,15 @@ def build_app(persistence=None) -> Application:
     app.add_handler(MessageHandler(filters.Text([BTN_SCHEDULE]), show_schedule))
     app.add_handler(CommandHandler("address", show_addresses))
     app.add_handler(MessageHandler(filters.Text([BTN_ADDRESS, OLD_ADDRESS]), show_addresses))
-    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(show:(\d+|all)|del:\d+|delok:\d+|delno|night)$"))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(show:(\d+|all)|del:\d+|delok:\d+|delno|night|set(:[a-z]+(:\d+)?)?)$"))
     app.add_handler(CommandHandler("stop", mute))
     app.add_handler(MessageHandler(filters.Text([BTN_MUTE, OLD_MUTE]), mute))
     app.add_handler(CommandHandler("resume", unmute))
     app.add_handler(MessageHandler(filters.Text([BTN_UNMUTE, OLD_UNMUTE]), unmute))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("share", share_cmd))
-    app.add_handler(CommandHandler("night", night_cmd))
+    app.add_handler(CommandHandler("night", settings_cmd))
+    app.add_handler(CommandHandler("settings", settings_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_error_handler(on_error)
     return app
