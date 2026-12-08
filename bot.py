@@ -10,6 +10,7 @@ import re
 import warnings
 from collections import defaultdict
 from datetime import datetime, timedelta
+from urllib.parse import quote
 
 from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, ReplyKeyboardMarkup,
                       Update)
@@ -175,6 +176,8 @@ async def refresh_addr(city_id: int, street_id: int, building: str, grp: str) ->
 # ---------- реєстрація адреси ----------
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     chat_id = update.effective_chat.id
+    source = re.sub(r"[^A-Za-z0-9_-]", "", ctx.args[0]) if getattr(ctx, "args", None) else ""
+    db.register(chat_id, str(datetime.now(TZ).date()), source)
     if db.subs(chat_id):
         await update.message.reply_text(
             "👋 Ваші адреси збережено. Графік — кнопка «📅 Графік», "
@@ -390,7 +393,17 @@ async def show_schedule(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("Графік для якої адреси?", reply_markup=InlineKeyboardMarkup(rows))
 
 
-def addresses_view(chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+SHARE_TEXT = ("⚡ Графік відключень світла Тернопільщини: картинка графіка, скільки лишилося до вимкнення, "
+              "нагадування за 30 хв і сповіщення про зміни. Безкоштовно 👇")
+
+
+def share_button(bot_username: str) -> InlineKeyboardButton:
+    link = f"https://t.me/{bot_username}?start=share"
+    return InlineKeyboardButton("📤 Поділитися ботом",
+                                url=f"https://t.me/share/url?url={quote(link)}&text={quote(SHARE_TEXT)}")
+
+
+def addresses_view(chat_id: int, bot_username: str = "") -> tuple[str, InlineKeyboardMarkup]:
     subs = db.subs(chat_id)
     if subs:
         text = "🏠 <b>Ваші адреси</b>\nНатисніть на адресу, щоб побачити графік, або 🗑, щоб видалити."
@@ -400,11 +413,13 @@ def addresses_view(chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
              InlineKeyboardButton("🗑", callback_data=f"del:{s['id']}")] for s in subs]
     if len(subs) < MAX_ADDRESSES:
         rows.append([InlineKeyboardButton("➕ Додати адресу", callback_data="add")])
+    if bot_username:
+        rows.append([share_button(bot_username)])
     return text, InlineKeyboardMarkup(rows)
 
 
 async def show_addresses(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    text, kb = addresses_view(update.effective_chat.id)
+    text, kb = addresses_view(update.effective_chat.id, ctx.bot.username)
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
@@ -438,7 +453,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await q.answer("Адресу видалено")
     else:
         await q.answer()
-    text, kb = addresses_view(chat_id)
+    text, kb = addresses_view(chat_id, ctx.bot.username)
     await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
@@ -455,9 +470,41 @@ async def unmute(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "/start — почати\n/grafik — графік\n/address — мої адреси\n"
+        "/start — почати\n/grafik — графік\n/address — мої адреси\n/share — поділитися ботом\n"
         "/stop — вимкнути сповіщення\n/resume — увімкнути знову\n/cancel — скасувати введення адреси"
     )
+
+
+async def share_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "Розкажіть про бота друзям, сусідам чи в чаті будинку — натисніть кнопку й оберіть, кому надіслати 👇",
+        reply_markup=InlineKeyboardMarkup([[share_button(ctx.bot.username)]]),
+    )
+
+
+async def stats_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Статистика — лише для власника бота."""
+    chat_id = update.effective_chat.id
+    if not db.is_admin(chat_id):
+        return
+    today = datetime.now(TZ).date()
+    st = db.stats(str(today), str(today - timedelta(days=7)))
+    lines = [
+        "📊 <b>Статистика бота</b>",
+        f"👥 Користувачів: <b>{st['users']}</b>",
+        f"🆕 Нових сьогодні: <b>{st['today']}</b>, за тиждень: <b>{st['week']}</b>",
+        f"🏠 Додали адресу: <b>{st['with_addr']}</b> (адрес загалом: {st['addresses']})",
+        f"🔔 Зі сповіщеннями: <b>{st['active']}</b>",
+    ]
+    if st["sources"]:
+        lines.append("\n🔗 <b>Звідки прийшли:</b>")
+        lines += [f"• {html.escape(r['src'])} — {r['n']}" for r in st["sources"]]
+    if st["cities"]:
+        lines.append("\n🏙 <b>Міста:</b>")
+        lines += [f"• {html.escape(r['city'] or '?')} — {r['n']}" for r in st["cities"]]
+    lines.append(f"\n<i>Посилання з міткою: t.me/{ctx.bot.username}?start=назва "
+                 "(латиницею, напр. osbb, fb) — тоді тут буде видно, звідки прийшли люди.</i>")
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 # ---------- фонові завдання ----------
@@ -590,6 +637,8 @@ def build_app(persistence=None) -> Application:
     app.add_handler(CommandHandler("resume", unmute))
     app.add_handler(MessageHandler(filters.Text([BTN_UNMUTE, OLD_UNMUTE]), unmute))
     app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("share", share_cmd))
+    app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_error_handler(on_error)
     return app
 
