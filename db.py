@@ -82,8 +82,13 @@ class DB:
         return f"{city_id}|{street_id}|{building}|{grp}"
 
     @staticmethod
+    def group_key(grp: str) -> str:
+        """Графік однаковий для всіх адрес однієї черги, тож зберігаємо й перевіряємо його по черзі."""
+        return f"grp|{grp}"
+
+    @staticmethod
     def key_of(sub) -> str:
-        return DB.addr_key(sub["city_id"], sub["street_id"], sub["building"], sub["grp"])
+        return DB.group_key(sub["grp"])
 
     # ---------- користувачі та адреси ----------
     def register(self, chat_id: int, today: str, source: str = "") -> bool:
