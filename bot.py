@@ -558,7 +558,8 @@ async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 mins = max(1, round((warn_at - now).total_seconds() / 60))
                 d = str(st.date())
                 day_total = sum(minutes_between(a, b) for a, b in intervals({d: days.get(d, {})}, OFF))
-                text = (f"⚠️ <b>Через {mins} хв вимкнуть світло</b>\n\n"
+                verb = "можуть вимкнути" if early else "вимкнуть"
+                text = (f"⚠️ <b>Через {mins} хв {verb} світло</b>\n\n"
                         f"🔴 Світла не буде <b>{fmt_range(st, en)}</b>\n")
                 if early or late:
                     text += f"🟡 Можливо {fmt_range(early or st, late or en)}\n"
