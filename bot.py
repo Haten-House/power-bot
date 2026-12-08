@@ -11,7 +11,8 @@ import warnings
 from collections import defaultdict
 from datetime import datetime, timedelta
 
-from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update)
+from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, ReplyKeyboardMarkup,
+                      Update)
 from telegram.constants import ParseMode
 from telegram.error import Forbidden, TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
@@ -20,7 +21,7 @@ from telegram.warnings import PTBUserWarning
 
 from db import DB
 from schedule import (MAYBE, OFF, TZ, day_title, fmt_dur, fmt_range, intervals, minutes_between,
-                      render_png, schedule_text, times_hash)
+                      render_days, schedule_text, times_hash)
 from toe_api import ToeApi, ToeApiError, not_in_schedule, resolve_group
 
 warnings.filterwarnings("ignore", category=PTBUserWarning)
@@ -112,14 +113,18 @@ def otg_name(city: dict) -> str:
 
 # ---------- надсилання ----------
 async def safe_send(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str,
-                    photo: bytes | None = None) -> None:
+                    photos: list | None = None) -> None:
+    """Текст + 0, 1 або кілька картинок (кілька — одним альбомом)."""
+    photos = photos or []
     try:
-        if photo and len(text) <= 1024:
-            await ctx.bot.send_photo(chat_id, photo, caption=text, parse_mode=ParseMode.HTML)
-        else:
-            if photo:
-                await ctx.bot.send_photo(chat_id, photo)
-            await ctx.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML)
+        if len(photos) == 1 and len(text) <= 1024:
+            await ctx.bot.send_photo(chat_id, photos[0], caption=text, parse_mode=ParseMode.HTML)
+            return
+        if len(photos) == 1:
+            await ctx.bot.send_photo(chat_id, photos[0])
+        elif photos:
+            await ctx.bot.send_media_group(chat_id, [InputMediaPhoto(p) for p in photos[:10]])
+        await ctx.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML)
     except Forbidden:
         log.info("Користувач %s заблокував бота — вимикаю", chat_id)
         db.set_active(chat_id, False)
@@ -132,8 +137,8 @@ async def send_schedule(ctx: ContextTypes.DEFAULT_TYPE, user, header: str = "") 
     days = db.get_days(key)
     now = datetime.now(TZ)
     text = (header + "\n\n" if header else "") + schedule_text(days, user["address"], user["grp"], now)
-    png = await asyncio.to_thread(render_png, days, user["address"], user["grp"], now)
-    await safe_send(ctx, user["chat_id"], text, png)
+    pngs = await asyncio.to_thread(render_days, days, user["grp"], now, db.get_created(key))
+    await safe_send(ctx, user["chat_id"], text, pngs)
 
 
 async def refresh_addr(city_id: int, street_id: int, building: str, grp: str) -> list:
@@ -148,8 +153,8 @@ async def refresh_addr(city_id: int, street_id: int, building: str, grp: str) ->
         if day < today:
             continue
         h = times_hash(v["times"])
+        db.put_day(key, day, h, v["times"], v.get("created", ""))
         if old.get(day) != h:
-            db.put_day(key, day, h, v["times"])
             if not first:
                 changes.append((day, "new" if day not in old else "changed"))
     db.mark_addr(key)
