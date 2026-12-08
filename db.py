@@ -36,6 +36,10 @@ class DB:
             CREATE TABLE IF NOT EXISTS addrs (
                 addr_key TEXT PRIMARY KEY
             );
+            CREATE TABLE IF NOT EXISTS meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS sent (
                 chat_id INTEGER NOT NULL,
                 key     TEXT    NOT NULL,
@@ -63,6 +67,15 @@ class DB:
                     (u["chat_id"], u["city_id"], u["street_id"], u["building"], u["grp"], u["address"]),
                 )
             self.c.execute("DROP TABLE users")
+        cols = [r[1] for r in self.c.execute("PRAGMA table_info(accounts)")]
+        if "joined" not in cols:
+            self.c.execute("ALTER TABLE accounts ADD COLUMN joined TEXT NOT NULL DEFAULT ''")
+            self.c.execute("ALTER TABLE accounts ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+        # власник бота — найперший користувач (той, хто його створив і запустив першим)
+        if not self.c.execute("SELECT 1 FROM meta WHERE key='admin'").fetchone():
+            first = self.c.execute("SELECT chat_id FROM accounts ORDER BY rowid LIMIT 1").fetchone()
+            if first:
+                self.c.execute("INSERT INTO meta(key, value) VALUES('admin', ?)", (str(first["chat_id"]),))
 
     @staticmethod
     def addr_key(city_id: int, street_id: int, building: str, grp: str) -> str:
@@ -73,6 +86,39 @@ class DB:
         return DB.addr_key(sub["city_id"], sub["street_id"], sub["building"], sub["grp"])
 
     # ---------- користувачі та адреси ----------
+    def register(self, chat_id: int, today: str, source: str = "") -> bool:
+        """Запам'ятати нового користувача (дата приходу й звідки). True — якщо він новий."""
+        new = self.c.execute("SELECT 1 FROM accounts WHERE chat_id=?", (chat_id,)).fetchone() is None
+        if new:
+            self.c.execute("INSERT INTO accounts(chat_id, active, joined, source) VALUES(?,1,?,?)",
+                           (chat_id, today, source[:32]))
+        if not self.c.execute("SELECT 1 FROM meta WHERE key='admin'").fetchone():
+            self.c.execute("INSERT INTO meta(key, value) VALUES('admin', ?)", (str(chat_id),))
+        self.c.commit()
+        return new
+
+    def is_admin(self, chat_id: int) -> bool:
+        r = self.c.execute("SELECT value FROM meta WHERE key='admin'").fetchone()
+        return bool(r) and r["value"] == str(chat_id)
+
+    def stats(self, today: str, week_ago: str) -> dict:
+        one = lambda q, *a: self.c.execute(q, a).fetchone()[0]  # noqa: E731
+        return {
+            "users": one("SELECT COUNT(*) FROM accounts"),
+            "with_addr": one("SELECT COUNT(DISTINCT chat_id) FROM subs"),
+            "active": one("SELECT COUNT(DISTINCT s.chat_id) FROM subs s JOIN accounts a "
+                          "ON a.chat_id = s.chat_id WHERE a.active = 1"),
+            "addresses": one("SELECT COUNT(*) FROM subs"),
+            "today": one("SELECT COUNT(*) FROM accounts WHERE joined = ?", today),
+            "week": one("SELECT COUNT(*) FROM accounts WHERE joined >= ?", week_ago),
+            "sources": self.c.execute(
+                "SELECT CASE WHEN source = '' THEN 'напряму' ELSE source END AS src, COUNT(*) AS n "
+                "FROM accounts GROUP BY src ORDER BY n DESC LIMIT 10").fetchall(),
+            "cities": self.c.execute(
+                "SELECT substr(address, 1, instr(address, ',') - 1) AS city, COUNT(*) AS n "
+                "FROM subs GROUP BY city ORDER BY n DESC LIMIT 10").fetchall(),
+        }
+
     def is_active(self, chat_id: int) -> bool:
         r = self.c.execute("SELECT active FROM accounts WHERE chat_id=?", (chat_id,)).fetchone()
         return bool(r["active"]) if r else True
