@@ -51,7 +51,7 @@ jobs:
           RUN_MINUTES: "25"
           CHECK_INTERVAL_MIN: "10"
           REMIND_BEFORE_MIN: "30"
-          REMIND_SLACK_MIN: "10"
+          REMIND_SLACK_MIN: "0"
         run: python run_once.py
 
       - name: Зашифрувати стан
