@@ -102,16 +102,66 @@ def day_text(day: str, times: dict, today: date) -> str:
     return "\n".join(lines)
 
 
+def _at(t: datetime, now: datetime) -> str:
+    """'о 16:30', 'завтра о 02:00' або 'о 02:00 (10.12)'."""
+    hm = t.strftime("%H:%M")
+    if t.date() == now.date():
+        return f"о {hm}"
+    if t.date() == now.date() + timedelta(days=1):
+        return f"завтра о {hm}"
+    return f"о {hm} ({t.strftime('%d.%m')})"
+
+
+def _left(t: datetime, now: datetime) -> str:
+    mins = max(1, -(-int((t - now).total_seconds()) // 60))  # округлення вгору
+    return fmt_dur(mins)
+
+
+def status_text(days: dict, now: datetime) -> str:
+    """Чи є зараз світло і скільки лишилося до вимкнення / увімкнення."""
+    offs = intervals(days, OFF)
+    maybes = intervals(days, MAYBE)
+    cur = next(((a, b) for a, b in offs if a <= now < b), None)
+    if cur:
+        a, b = cur
+        line = f"🔴 <b>Зараз світла немає</b>\n💡 Увімкнуть через <b>{_left(b, now)}</b> ({_at(b, now)})"
+        late = next((y for x, y in maybes if x == b), None)
+        if late:
+            line += f"\n🟡 можливо лише {_at(late, now)}"
+        return line
+    line = "🟢 <b>Зараз світло є</b>"
+    if any(x <= now < y for x, y in maybes):
+        line += " (але зараз можливе відключення)"
+    nxt = next(((a, b) for a, b in offs if a > now), None)
+    if not nxt:
+        return line + "\n✅ Відключень за графіком більше немає"
+    a, b = nxt
+    if b.hour == 0 and b.minute == 0 and b.date() == a.date() + timedelta(days=1):
+        till = "24:00"
+    else:
+        till = b.strftime("%H:%M") + (" наступного дня" if b.date() != a.date() else "")
+    line += f"\n⚠️ Вимкнуть через <b>{_left(a, now)}</b> ({_at(a, now)}), до {till}"
+    early = next((x for x, y in maybes if y == a and x > now), None)
+    if early:
+        line += f"\n🟡 можливо вже {_at(early, now)}"
+    return line
+
+
 def schedule_text(days: dict, address: str, group: str, now: datetime) -> str:
     today = now.date()
     parts = [f"📍 {html.escape(address)}\n⚡ Черга <b>{html.escape(group)}</b>"]
     shown = [d for d in sorted(days) if date.fromisoformat(d) >= today]
     if not shown:
         parts.append("ℹ️ На сайті обленерго поки немає графіка для вашої черги.")
+        return "\n\n".join(parts)
+    parts.append(status_text(days, now))
+    totals = []
     for d in shown:
-        parts.append(day_text(d, days[d], today))
-    if shown and str(today + timedelta(days=1)) not in days:
-        parts.append("<i>Графік на завтра ще не опубліковано.</i>")
+        total = sum(minutes_between(a, b) for a, b in intervals({d: days[d]}, OFF))
+        totals.append(f"⏱ Без світла {day_title(d, today).split(',')[0]}: <b>{fmt_dur(total) if total else '0 год'}</b>")
+    if str(today + timedelta(days=1)) not in days:
+        totals.append("<i>Графік на завтра ще не опубліковано.</i>")
+    parts.append("\n".join(totals))
     return "\n\n".join(parts)
 
 
