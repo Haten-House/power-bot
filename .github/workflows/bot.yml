@@ -1,0 +1,77 @@
+name: Power outage bot
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # кожні 10 хв (GitHub може запускати із запізненням)
+  workflow_dispatch:          # кнопка «Run workflow» для ручного запуску
+
+# одночасно працює лише один запуск, наступний чекає в черзі
+concurrency:
+  group: power-bot
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write   # для кешу стану і щоб GitHub не вимкнув розклад через 60 днів
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Відновити стан бота
+        uses: actions/cache/restore@v4
+        with:
+          path: state.enc
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+
+      - name: Розшифрувати стан
+        env:
+          KEY: ${{ secrets.BOT_TOKEN }}
+        run: |
+          mkdir -p state
+          if [ -f state.enc ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:KEY -in state.enc | tar xz \
+              || echo "Старий стан не вдалося прочитати — починаю з нуля"
+          fi
+
+      - name: Запустити бота
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          RUN_MINUTES: "8"
+          CHECK_INTERVAL_MIN: "10"
+          REMIND_BEFORE_MIN: "30"
+          REMIND_SLACK_MIN: "10"
+        run: python run_once.py
+
+      - name: Зашифрувати стан
+        if: always()
+        env:
+          KEY: ${{ secrets.BOT_TOKEN }}
+        run: tar cz state | openssl enc -aes-256-cbc -pbkdf2 -pass env:KEY -out state.enc
+
+      - name: Зберегти стан бота
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state.enc
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Прибрати старі копії стану й не дати GitHub вимкнути розклад
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --repo "$GITHUB_REPOSITORY" --key state- --sort created_at --order desc \
+            --limit 100 --json id -q '.[5:][].id' | xargs -r -n1 gh cache delete --repo "$GITHUB_REPOSITORY" || true
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/bot.yml/enable" || true
