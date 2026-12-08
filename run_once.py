@@ -106,7 +106,7 @@ async def main() -> None:
                 await app.update_persistence()
 
         # даємо фоновим завданням (напр. розсилці) завершитися, перш ніж зберегти стан
-        pending = [t for t in (poll_task, remind_task) if t and not t.done()]
+        pending = [t for t in (poll_task, remind_task, *bot.BG_TASKS) if t and not t.done()]
         if pending:
             await asyncio.wait(pending, timeout=600)
         if offset is not None:  # підтверджуємо Telegram, що все оброблено
