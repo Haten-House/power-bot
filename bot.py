@@ -51,6 +51,8 @@ REMIND_BEFORE_MIN = int(os.environ.get("REMIND_BEFORE_MIN", "30"))
 # Запас на паузи між запусками на GitHub: нагадування може прийти трохи раніше, але не пізно
 REMIND_SLACK_MIN = int(os.environ.get("REMIND_SLACK_MIN", "0"))
 DB_PATH = os.environ.get("DB_PATH", "bot.db")
+# Нічний режим: у ці години фонові сповіщення приходять беззвучно
+NIGHT_FROM, NIGHT_TO = 22, 7
 
 db = DB(DB_PATH)
 api = ToeApi()
@@ -129,28 +131,39 @@ async def _throttle() -> None:
     _last_send = time.monotonic()
 
 
-async def _send(ctx, chat_id: int, text: str, photos: list, reply_markup) -> list:
+def is_night(now: datetime | None = None) -> bool:
+    h = (now or datetime.now(TZ)).hour
+    return h >= NIGHT_FROM or h < NIGHT_TO
+
+
+def quiet_for(chat_id: int) -> bool:
+    """Чи слати фонове сповіщення цій людині беззвучно (ніч + увімкнений нічний режим)."""
+    return is_night() and db.night_mode(chat_id)
+
+
+async def _send(ctx, chat_id: int, text: str, photos: list, reply_markup, silent: bool = False) -> list:
     ids = []
+    q = {"disable_notification": True} if silent else {}
     await _throttle()
     if len(photos) == 1 and len(text) <= 1024:
         m = await ctx.bot.send_photo(chat_id, photos[0], caption=text, parse_mode=ParseMode.HTML,
-                                     reply_markup=reply_markup)
+                                     reply_markup=reply_markup, **q)
         return [m.photo[-1].file_id] if getattr(m, "photo", None) else []
     if len(photos) == 1:
-        m = await ctx.bot.send_photo(chat_id, photos[0])
+        m = await ctx.bot.send_photo(chat_id, photos[0], **q)
         ids = [m.photo[-1].file_id] if getattr(m, "photo", None) else []
         await _throttle()
     elif photos:
-        ms = await ctx.bot.send_media_group(chat_id, [InputMediaPhoto(p) for p in photos[:10]])
+        ms = await ctx.bot.send_media_group(chat_id, [InputMediaPhoto(p) for p in photos[:10]], **q)
         ids = [m.photo[-1].file_id for m in (ms or []) if getattr(m, "photo", None)]
         await _throttle()
-    await ctx.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+    await ctx.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=reply_markup, **q)
     return ids
 
 
 async def safe_send(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str,
-                    photos: list | None = None, reply_markup=None) -> list:
-    """Текст + 0, 1 або кілька картинок (кілька — одним альбомом).
+                    photos: list | None = None, reply_markup=None, silent: bool = False) -> list:
+    """Текст + 0, 1 або кілька картинок (кілька — одним альбомом). silent — без звуку.
 
     Картинка — це байти PNG або file_id уже надісланої картинки. Повертає file_id надісланих
     картинок, щоб наступним користувачам не завантажувати ту саму картинку знову.
@@ -158,7 +171,7 @@ async def safe_send(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str,
     photos = photos or []
     for _ in range(3):
         try:
-            return await _send(ctx, chat_id, text, photos, reply_markup)
+            return await _send(ctx, chat_id, text, photos, reply_markup, silent)
         except RetryAfter as e:
             ra = e.retry_after
             delay = ra.total_seconds() if hasattr(ra, "total_seconds") else float(ra)
@@ -175,7 +188,7 @@ async def safe_send(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str,
 
 
 async def send_schedule(ctx: ContextTypes.DEFAULT_TYPE, sub, header: str = "",
-                        photos: list | None = None) -> list:
+                        photos: list | None = None, silent: bool = False) -> list:
     """Графік для адреси. photos — уже готові картинки (щоб не малювати їх для кожного заново)."""
     key = db.key_of(sub)
     days = db.get_days(key)
@@ -183,7 +196,7 @@ async def send_schedule(ctx: ContextTypes.DEFAULT_TYPE, sub, header: str = "",
     text = (header + "\n\n" if header else "") + schedule_text(days, sub["address"], sub["grp"], now)
     if photos is None:
         photos = await asyncio.to_thread(render_days, days, sub["grp"], now, db.get_created(key))
-    return await safe_send(ctx, sub["chat_id"], text, photos, main_kb(db.is_active(sub["chat_id"])))
+    return await safe_send(ctx, sub["chat_id"], text, photos, main_kb(db.is_active(sub["chat_id"])), silent)
 
 
 def short_label(sub) -> str:
@@ -455,6 +468,9 @@ def addresses_view(chat_id: int, bot_username: str = "") -> tuple[str, InlineKey
              InlineKeyboardButton("🗑", callback_data=f"del:{s['id']}")] for s in subs]
     if len(subs) < MAX_ADDRESSES:
         rows.append([InlineKeyboardButton("➕ Додати адресу", callback_data="add")])
+    night = db.night_mode(chat_id)
+    rows.append([InlineKeyboardButton(
+        f"🌙 Нічний режим: {'увімкнено' if night else 'вимкнено'}", callback_data="night")])
     if bot_username:
         rows.append([share_button(bot_username)])
     return text, InlineKeyboardMarkup(rows)
@@ -466,10 +482,17 @@ async def show_addresses(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Inline-кнопки: show:<id>|all, del:<id>, delok:<id>, delno."""
+    """Inline-кнопки: show:<id>|all, del:<id>, delok:<id>, delno, night."""
     q = update.callback_query
     chat_id = update.effective_chat.id
     action, _, arg = q.data.partition(":")
+    if action == "night":
+        on = not db.night_mode(chat_id)
+        db.set_night_mode(chat_id, on)
+        await q.answer(NIGHT_ON_TEXT if on else NIGHT_OFF_TEXT, show_alert=True)
+        text, kb = addresses_view(chat_id, ctx.bot.username)
+        await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
     if action == "show":
         subs = db.subs(chat_id) if arg == "all" else [s for s in [db.sub(chat_id, int(arg))] if s]
         if not subs:
@@ -499,6 +522,19 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
+NIGHT_ON_TEXT = (f"🌙 Нічний режим увімкнено: з {NIGHT_FROM}:00 до {NIGHT_TO:02d}:00 сповіщення "
+                 "приходитимуть беззвучно.")
+NIGHT_OFF_TEXT = "🔔 Нічний режим вимкнено: сповіщення приходитимуть зі звуком і вночі."
+
+
+async def night_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    on = not db.night_mode(chat_id)
+    db.set_night_mode(chat_id, on)
+    await update.message.reply_text(NIGHT_ON_TEXT if on else NIGHT_OFF_TEXT,
+                                    reply_markup=main_kb(db.is_active(chat_id)))
+
+
 async def mute(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     db.set_active(update.effective_chat.id, False)
     await update.message.reply_text("🔕 Сповіщення вимкнено. Графік можна дивитися як і раніше.",
@@ -513,6 +549,7 @@ async def unmute(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "/start — почати\n/grafik — графік\n/address — мої адреси\n/share — поділитися ботом\n"
+        "/night — нічний режим (беззвучно з 22:00 до 07:00)\n"
         "/stop — вимкнути сповіщення\n/resume — увімкнути знову\n/cancel — скасувати введення адреси"
     )
 
@@ -616,7 +653,7 @@ async def poll_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
             photos = await asyncio.to_thread(render_days, db.get_days(key), users[0]["grp"],
                                              datetime.now(TZ), db.get_created(key))
             for u in users:
-                ids = await send_schedule(ctx, u, header, photos)
+                ids = await send_schedule(ctx, u, header, photos, silent=quiet_for(u["chat_id"]))
                 if ids and len(ids) == len(photos) and photos and isinstance(photos[0], bytes):
                     photos = ids
         await asyncio.sleep(1)  # не навантажуємо сайт обленерго
@@ -672,7 +709,7 @@ async def remind(ctx, users, key: str, day: str, text: str) -> None:
         if not db.was_sent(u["chat_id"], k):
             db.mark_sent(u["chat_id"], k, day)
             addr = f"📍 {html.escape(u['address'])} (черга {html.escape(u['grp'])})"
-            await safe_send(ctx, u["chat_id"], f"{text}\n\n{addr}")
+            await safe_send(ctx, u["chat_id"], f"{text}\n\n{addr}", silent=quiet_for(u["chat_id"]))
 
 
 async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -716,13 +753,14 @@ def build_app(persistence=None) -> Application:
     app.add_handler(MessageHandler(filters.Text([BTN_SCHEDULE]), show_schedule))
     app.add_handler(CommandHandler("address", show_addresses))
     app.add_handler(MessageHandler(filters.Text([BTN_ADDRESS, OLD_ADDRESS]), show_addresses))
-    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(show:(\d+|all)|del:\d+|delok:\d+|delno)$"))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(show:(\d+|all)|del:\d+|delok:\d+|delno|night)$"))
     app.add_handler(CommandHandler("stop", mute))
     app.add_handler(MessageHandler(filters.Text([BTN_MUTE, OLD_MUTE]), mute))
     app.add_handler(CommandHandler("resume", unmute))
     app.add_handler(MessageHandler(filters.Text([BTN_UNMUTE, OLD_UNMUTE]), unmute))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("share", share_cmd))
+    app.add_handler(CommandHandler("night", night_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_error_handler(on_error)
     return app
