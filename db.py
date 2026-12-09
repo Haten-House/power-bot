@@ -114,7 +114,7 @@ class DB:
         if new:
             self.c.execute("INSERT INTO accounts(chat_id, active, joined, source) VALUES(?,1,?,?)",
                            (chat_id, today, source[:32]))
-        if not self.c.execute("SELECT 1 FROM meta WHERE key='admin'").fetchone():
+        if chat_id > 0 and not self.c.execute("SELECT 1 FROM meta WHERE key='admin'").fetchone():
             self.c.execute("INSERT INTO meta(key, value) VALUES('admin', ?)", (str(chat_id),))
         self.c.commit()
         return new
@@ -135,16 +135,19 @@ class DB:
     def stats(self, today: str, week_ago: str) -> dict:
         one = lambda q, *a: self.c.execute(q, a).fetchone()[0]  # noqa: E731
         return {
-            "users": one("SELECT COUNT(*) FROM accounts"),
-            "with_addr": one("SELECT COUNT(DISTINCT chat_id) FROM subs"),
+            # chat_id > 0 — люди, < 0 — групи й канали (рахуємо окремо)
+            "users": one("SELECT COUNT(*) FROM accounts WHERE chat_id > 0"),
+            "with_addr": one("SELECT COUNT(DISTINCT chat_id) FROM subs WHERE chat_id > 0"),
             "active": one("SELECT COUNT(DISTINCT s.chat_id) FROM subs s JOIN accounts a "
-                          "ON a.chat_id = s.chat_id WHERE a.active = 1"),
+                          "ON a.chat_id = s.chat_id WHERE a.active = 1 AND s.chat_id > 0"),
             "addresses": one("SELECT COUNT(*) FROM subs"),
-            "today": one("SELECT COUNT(*) FROM accounts WHERE joined = ?", today),
-            "week": one("SELECT COUNT(*) FROM accounts WHERE joined >= ?", week_ago),
+            "today": one("SELECT COUNT(*) FROM accounts WHERE joined = ? AND chat_id > 0", today),
+            "week": one("SELECT COUNT(*) FROM accounts WHERE joined >= ? AND chat_id > 0", week_ago),
+            "groups": one("SELECT COUNT(DISTINCT s.chat_id) FROM subs s JOIN accounts a "
+                          "ON a.chat_id = s.chat_id WHERE a.active = 1 AND s.chat_id < 0"),
             "sources": self.c.execute(
                 "SELECT CASE WHEN source = '' THEN 'напряму' ELSE source END AS src, COUNT(*) AS n "
-                "FROM accounts GROUP BY src ORDER BY n DESC LIMIT 10").fetchall(),
+                "FROM accounts WHERE chat_id > 0 GROUP BY src ORDER BY n DESC LIMIT 10").fetchall(),
             "cities": self.c.execute(
                 "SELECT substr(address, 1, instr(address, ',') - 1) AS city, COUNT(*) AS n "
                 "FROM subs GROUP BY city ORDER BY n DESC LIMIT 10").fetchall(),
@@ -186,11 +189,22 @@ class DB:
     def summary_accounts(self) -> list:
         """Активні користувачі з увімкненим ранковим зведенням і хоча б однією адресою."""
         return self.c.execute(
-            "SELECT a.chat_id, a.night FROM accounts a WHERE a.active=1 AND a.summary=1 "
+            "SELECT a.chat_id, a.night FROM accounts a WHERE a.active=1 AND a.summary=1 AND a.chat_id > 0 "
             "AND EXISTS (SELECT 1 FROM subs s WHERE s.chat_id=a.chat_id)").fetchall()
 
     def all_chats(self) -> list:
-        return [r["chat_id"] for r in self.c.execute("SELECT chat_id FROM accounts ORDER BY rowid")]
+        """Усі люди (без груп і каналів) — для оголошень."""
+        return [r["chat_id"] for r in self.c.execute("SELECT chat_id FROM accounts WHERE chat_id > 0 ORDER BY rowid")]
+
+    def migrate_chat(self, old: int, new: int) -> None:
+        """Група стала супергрупою й отримала новий id — переносимо адреси й налаштування."""
+        if old == new:
+            return
+        if not self.c.execute("SELECT 1 FROM accounts WHERE chat_id=?", (new,)).fetchone():
+            self.c.execute("UPDATE accounts SET chat_id=? WHERE chat_id=?", (new, old))
+        self.c.execute("UPDATE OR IGNORE subs SET chat_id=? WHERE chat_id=?", (new, old))
+        self.c.execute("UPDATE OR IGNORE sent SET chat_id=? WHERE chat_id=?", (new, old))
+        self.c.commit()
 
     # ---------- планові роботи та аварійні відключення ----------
     def active_streets(self) -> list:
