@@ -123,6 +123,8 @@ async def main() -> None:
                 await app.update_persistence()
 
         # даємо фоновим завданням (напр. розсилці) завершитися, перш ніж зберегти стан
+        if hasattr(bot, "stop_backlog"):
+            bot.stop_backlog()  # фонова розсилка продовжиться в наступному запуску
         if chat_tasks:  # спершу дати відповіді всім, хто встиг написати
             await asyncio.wait(list(chat_tasks.values()), timeout=120)
         pending = [t for t in (poll_task, remind_task, *bot.BG_TASKS) if t and not t.done()]
