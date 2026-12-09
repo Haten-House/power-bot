@@ -16,8 +16,8 @@ from urllib.parse import quote
 from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, ReplyKeyboardMarkup,
                       Update)
 from telegram.constants import ParseMode
-from telegram.error import Forbidden, RetryAfter, TelegramError
-from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
+from telegram.error import ChatMigrated, Forbidden, RetryAfter, TelegramError
+from telegram.ext import (Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, ContextTypes,
                           ConversationHandler, MessageHandler, filters)
 from telegram.warnings import PTBUserWarning
 
@@ -78,8 +78,10 @@ def main_kb(active: bool = True, admin: bool = False) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
-def kb_for(chat_id: int, active: bool | None = None) -> ReplyKeyboardMarkup:
-    """Нижні кнопки для конкретної людини (у власника — ще й «📢 Оголошення»)."""
+def kb_for(chat_id: int, active: bool | None = None) -> ReplyKeyboardMarkup | None:
+    """Нижні кнопки для конкретної людини (у власника — ще й «📢 Оголошення»). У групах — без кнопок."""
+    if chat_id < 0:
+        return None
     return main_kb(db.is_active(chat_id) if active is None else active, db.is_admin(chat_id))
 
 
@@ -190,6 +192,9 @@ async def safe_send(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str,
             log.info("Користувач %s заблокував бота — вимикаю", chat_id)
             db.set_active(chat_id, False)
             return []
+        except ChatMigrated as e:  # група стала супергрупою — новий id
+            db.migrate_chat(chat_id, e.new_chat_id)
+            chat_id = e.new_chat_id
         except TelegramError as e:
             log.warning("Не вдалося надіслати %s: %s", chat_id, e)
             return []
@@ -242,7 +247,14 @@ async def refresh_addr(city_id: int, street_id: int, building: str, grp: str) ->
 # ---------- реєстрація адреси ----------
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     chat_id = update.effective_chat.id
+    ctx.user_data.clear()
     source = re.sub(r"[^A-Za-z0-9_-]", "", ctx.args[0]) if getattr(ctx, "args", None) else ""
+    gm = re.fullmatch(r"g(\d{5,20})", source)
+    if gm:  # прийшли з кнопки «Налаштувати адресу» у групі
+        if db.register(chat_id, str(datetime.now(TZ).date()), "group"):
+            await update_live_counter(ctx.bot)
+        await group_panel(ctx, chat_id, update.effective_user.id, -int(gm.group(1)))
+        return ConversationHandler.END
     if db.register(chat_id, str(datetime.now(TZ).date()), source):
         await update_live_counter(ctx.bot)
     if db.subs(chat_id):
@@ -380,6 +392,7 @@ async def picked_house(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
 async def finish(update: Update, ctx: ContextTypes.DEFAULT_TYPE, house: dict) -> int:
     chat_id = update.effective_chat.id
+    target = ctx.user_data.get("target") or chat_id  # адреса для групи — від її адміністратора
     city, street = ctx.user_data["city"], ctx.user_data["street"]
     building = str(house.get("buildingName", "")).strip()
     if not_in_schedule(house.get("chergGpv")):
@@ -390,8 +403,10 @@ async def finish(update: Update, ctx: ContextTypes.DEFAULT_TYPE, house: dict) ->
     groups = await api.building_groups(city["id"], street["id"], building)
     grp = resolve_group(house, groups)
     address = f"{city.get('name')}, {street.get('name')}, буд. {building}"
-    sub_id, why = db.add_sub(chat_id, city["id"], street["id"], building, grp, address)
+    sub_id, why = db.add_sub(target, city["id"], street["id"], building, grp, address)
     ctx.user_data.clear()
+    if target != chat_id:
+        return await finish_group(ctx, chat_id, target, sub_id, why, address, grp)
     active = db.is_active(chat_id)
     kb = kb_for(chat_id, active)
     if why == "limit":
@@ -454,6 +469,9 @@ async def show_one(ctx: ContextTypes.DEFAULT_TYPE, sub) -> None:
 
 async def show_schedule(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     subs = db.subs(update.effective_chat.id)
+    if not subs and update.effective_chat.id < 0:
+        await group_menu(update, ctx)
+        return
     if not subs:
         await update.message.reply_text("Спершу додайте адресу: /start")
         return
@@ -664,6 +682,7 @@ async def stats_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"🆕 Нових сьогодні: <b>{st['today']}</b>, за тиждень: <b>{st['week']}</b>",
         f"🏠 Додали адресу: <b>{st['with_addr']}</b> (адрес загалом: {st['addresses']})",
         f"🔔 Зі сповіщеннями: <b>{st['active']}</b>",
+        f"👥 Груп і каналів з адресою: <b>{st['groups']}</b>",
     ]
     if st["sources"]:
         lines.append("\n🔗 <b>Звідки прийшли:</b>")
@@ -1062,9 +1081,16 @@ def build_app(persistence=None) -> Application:
         persistent=persistence is not None,
     )
     app.add_handler(bc_conv)
+    # у групах і каналах: бота додали/видалили; команди налаштування ведуть у приватний чат
+    app.add_handler(ChatMemberHandler(on_my_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, on_migrate))
+    app.add_handler(CommandHandler(["start", "address", "settings", "night", "stop", "resume", "help"],
+                                   group_menu, filters=filters.ChatType.GROUPS))
+    app.add_handler(CallbackQueryHandler(group_button, pattern=r"^g(del|on|off|panel):-?\d+(:\d+)?$"))
     conv = ConversationHandler(
         entry_points=[CommandHandler("start", start),
-                      CallbackQueryHandler(start_new, pattern=r"^add$")],
+                      CallbackQueryHandler(start_new, pattern=r"^add$"),
+                      CallbackQueryHandler(group_add, pattern=r"^gadd:-?\d+$")],
         states={
             CITY: [MessageHandler(text & ~menu, got_city),
                    CallbackQueryHandler(picked_city, pattern=r"^city:\d+$")],
@@ -1107,6 +1133,182 @@ def main() -> None:
     log.info("Бот запущено: перевірка графіка кожні %s хв, нагадування за %s хв",
              CHECK_INTERVAL_MIN, REMIND_BEFORE_MIN)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+# ---------- групи (наприклад, ОСББ) і канали ----------
+def group_link(bot_username: str, gid: int) -> str:
+    return f"https://t.me/{bot_username}?start=g{-gid}"
+
+
+def group_setup_kb(bot_username: str, gid: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Налаштувати адресу",
+                                                       url=group_link(bot_username, gid))]])
+
+
+async def is_group_admin(bot, gid: int, user_id: int) -> bool:
+    try:
+        m = await bot.get_chat_member(gid, user_id)
+    except TelegramError:
+        return False
+    return m.status in ("creator", "administrator")
+
+
+async def on_my_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Бота додали в групу/канал (або видалили з неї)."""
+    m = update.my_chat_member
+    chat = m.chat
+    if chat.type == "private":
+        return
+    old, new = m.old_chat_member.status, m.new_chat_member.status
+    if new in ("left", "kicked"):
+        db.set_active(chat.id, False)
+        return
+    if old not in ("left", "kicked"):
+        return  # змінилися лише права бота
+    db.register(chat.id, str(datetime.now(TZ).date()), "group")
+    db.set_active(chat.id, True)
+    kb = group_setup_kb(ctx.bot.username, chat.id)
+    title = html.escape(chat.title or "")
+    adder = m.from_user
+    if adder and not adder.is_bot:
+        try:
+            await ctx.bot.send_message(
+                adder.id, f"✅ Мене додано в «{title}».\nВкажіть адресу будинку — і я писатиму туди графік, "
+                          "нагадування та зміни 👇", parse_mode=ParseMode.HTML, reply_markup=kb)
+        except TelegramError:
+            pass  # людина ще не запускала бота — тоді лишається кнопка в самій групі
+    if chat.type != "channel":
+        await safe_send(ctx, chat.id,
+                        "👋 Привіт! Я надсилатиму сюди графік відключень світла Тернопільобленерго, "
+                        "нагадування перед вимкненням і увімкненням, зміни графіка, планові й аварійні "
+                        "відключення — для адреси вашого будинку.\n\n"
+                        "Адміністратор групи: натисніть кнопку, щоб вказати адресу 👇", reply_markup=kb)
+
+
+async def on_migrate(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    if msg and msg.migrate_to_chat_id:
+        db.migrate_chat(msg.chat_id, msg.migrate_to_chat_id)
+
+
+async def group_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Команди налаштування, надіслані в групі: показуємо адресу й кнопку для адміністратора."""
+    gid = update.effective_chat.id
+    db.register(gid, str(datetime.now(TZ).date()), "group")
+    subs = db.subs(gid)
+    if subs:
+        text = "📍 Адреса цієї групи:\n" + "\n".join(f"• {html.escape(s['address'])}" for s in subs)
+        text += "\n\nГрафік — /grafik"
+    else:
+        text = "📍 Адресу для цієї групи ще не вказано."
+    text += "\nЗмінити адресу чи вимкнути сповіщення може адміністратор групи — кнопкою нижче."
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML,
+                                    reply_markup=group_setup_kb(ctx.bot.username, gid))
+
+
+def group_panel_view(gid: int, title: str) -> tuple[str, InlineKeyboardMarkup]:
+    subs = db.subs(gid)
+    active = db.is_active(gid)
+    lines = [f"👥 <b>{html.escape(title)}</b>", ""]
+    if subs:
+        lines.append("Адреса, для якої я пишу в цю групу:")
+        lines += [f"📍 {html.escape(s['address'])} (черга {html.escape(s['grp'])})" for s in subs]
+        lines += ["", "🔔 Сповіщення в групі: <b>увімкнено</b>" if active else
+                  "🔕 Сповіщення в групі: <b>вимкнено</b>"]
+    else:
+        lines.append("Адресу ще не вказано — додайте адресу будинку, і я почну писати в групу.")
+    rows = [[InlineKeyboardButton(f"🗑 {short_label(s)}", callback_data=f"gdel:{gid}:{s['id']}")] for s in subs]
+    if len(subs) < MAX_ADDRESSES:
+        rows.append([InlineKeyboardButton("➕ Додати адресу будинку", callback_data=f"gadd:{gid}")])
+    if subs:
+        rows.append([InlineKeyboardButton("🔕 Вимкнути сповіщення" if active else "🔔 Увімкнути сповіщення",
+                                          callback_data=f"g{'off' if active else 'on'}:{gid}")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def _group_title(bot, gid: int) -> str:
+    try:
+        return (await bot.get_chat(gid)).title or "Група"
+    except TelegramError:
+        return "Група"
+
+
+async def group_panel(ctx, chat_id: int, user_id: int, gid: int) -> None:
+    """Керування адресою групи — у приватному чаті, лише для адміністраторів групи."""
+    if not await is_group_admin(ctx.bot, gid, user_id):
+        await ctx.bot.send_message(chat_id, "⛔️ Змінювати налаштування групи може лише її адміністратор "
+                                            "(і бот має бути в цій групі).", reply_markup=kb_for(chat_id))
+        return
+    text, kb = group_panel_view(gid, await _group_title(ctx.bot, gid))
+    await ctx.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def group_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    parts = q.data.split(":")
+    action, gid = parts[0][1:], int(parts[1])
+    if not await is_group_admin(ctx.bot, gid, q.from_user.id):
+        await q.answer("Лише адміністратор групи може це змінювати", show_alert=True)
+        return
+    if action == "del":
+        db.delete_sub(gid, int(parts[2]))
+        await q.answer("Адресу видалено")
+    elif action in ("on", "off"):
+        db.set_active(gid, action == "on")
+        await q.answer("Сповіщення увімкнено" if action == "on" else "Сповіщення вимкнено")
+    else:
+        await q.answer()
+    text, kb = group_panel_view(gid, await _group_title(ctx.bot, gid))
+    try:
+        await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except TelegramError as e:
+        if "not modified" not in str(e).lower():
+            raise
+
+
+async def group_add(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    """«➕ Додати адресу будинку» для групи — далі звичайне введення адреси."""
+    q = update.callback_query
+    gid = int(q.data.split(":")[1])
+    chat_id = update.effective_chat.id
+    if not await is_group_admin(ctx.bot, gid, q.from_user.id):
+        await q.answer("Лише адміністратор групи може це змінювати", show_alert=True)
+        return ConversationHandler.END
+    await q.answer()
+    if len(db.subs(gid)) >= MAX_ADDRESSES:
+        await ctx.bot.send_message(chat_id, f"⚠️ Для групи можна зберегти не більше {MAX_ADDRESSES} адрес.")
+        return ConversationHandler.END
+    ctx.user_data.clear()
+    ctx.user_data["target"] = gid
+    await ctx.bot.send_message(chat_id, "🏙 Напишіть населений пункт будинку для групи "
+                                        "(напр. <b>Тернопіль</b>) або /cancel:", parse_mode=ParseMode.HTML)
+    return CITY
+
+
+async def finish_group(ctx, chat_id: int, gid: int, sub_id, why: str, address: str, grp: str) -> int:
+    kb = kb_for(chat_id)
+    if why == "limit":
+        await ctx.bot.send_message(chat_id, f"⚠️ Для групи можна зберегти не більше {MAX_ADDRESSES} адрес.",
+                                   reply_markup=kb)
+        return ConversationHandler.END
+    if why == "dup":
+        await ctx.bot.send_message(chat_id, "ℹ️ Ця адреса вже є в групі.", reply_markup=kb)
+        return ConversationHandler.END
+    db.set_active(gid, True)
+    await ctx.bot.send_message(
+        chat_id, f"✅ Адресу групи збережено:\n📍 {html.escape(address)}\n⚡ Черга <b>{html.escape(grp)}</b>\n\n"
+                 "Зараз надішлю туди графік. Далі писатиму в групу нагадування за 30 хв, зміни графіка, "
+                 "планові й аварійні відключення (вночі — без звуку).",
+        parse_mode=ParseMode.HTML, reply_markup=kb)
+    sub = db.sub(gid, sub_id)
+    try:
+        await refresh_addr(sub["city_id"], sub["street_id"], sub["building"], sub["grp"])
+    except ToeApiError as e:
+        log.warning("first schedule fetch: %s", e)
+    await send_schedule(ctx, sub, "👋 Тепер я надсилатиму сюди графік відключень і нагадування.")
+    text, pkb = group_panel_view(gid, await _group_title(ctx.bot, gid))
+    await ctx.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=pkb)
+    return ConversationHandler.END
 
 
 async def start_new(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
