@@ -858,10 +858,10 @@ def start_backlog(ctx) -> None:
 
 
 def stop_backlog() -> None:
-    """Перед перезапуском: фонову розсилку не чекаємо — наступний запуск продовжить її з того ж місця."""
-    t = _BACKLOG["task"]
-    if t is not None and not t.done():
-        t.cancel()
+    """Перед перезапуском: фонові розсилки не чекаємо — наступний запуск продовжить їх з того ж місця."""
+    for t in (_BACKLOG["task"], _MORNING["task"]):
+        if t is not None and not t.done():
+            t.cancel()
 
 
 # ---------- планові роботи та аварійні відключення ----------
@@ -959,6 +959,10 @@ async def morning_job(ctx) -> None:
         # лише в першу годину-дві після пробудження (новим користувачам опівдні «доброго ранку» не шлемо)
         if not wake <= now.hour < wake + 2 or db.was_sent(acc["chat_id"], f"morning|{today}"):
             continue
+        while _URGENT_ACTIVE[0]:  # нагадування й термінові зміни — першими
+            await asyncio.sleep(0.5)
+        if db.was_sent(acc["chat_id"], f"morning|{today}"):
+            continue
         db.mark_sent(acc["chat_id"], f"morning|{today}", today)
         parts = [f"☀️ <b>Доброго ранку! Графік на сьогодні, {now.strftime('%d.%m')}</b>"]
         for sub in db.subs(acc["chat_id"]):
@@ -976,7 +980,22 @@ async def morning_job(ctx) -> None:
                     block.append("🟢 Відключень не заплановано")
             block += events_lines(sub, now)
             parts.append("\n".join(block))
-        await safe_send(ctx, acc["chat_id"], "\n\n".join(parts), silent=True)
+        try:
+            await safe_send(ctx, acc["chat_id"], "\n\n".join(parts), silent=True)
+        except asyncio.CancelledError:  # перезапуск — цій людині надішле наступний запуск
+            db.c.execute("DELETE FROM sent WHERE chat_id=? AND key=?", (acc["chat_id"], f"morning|{today}"))
+            db.c.commit()
+            raise
+
+
+_MORNING: dict = {"task": None}
+
+
+def start_morning(ctx) -> None:
+    """Ранкове зведення — у фоні й з найнижчим пріоритетом, щоб не затримувати нагадування."""
+    t = _MORNING["task"]
+    if t is None or t.done():
+        _MORNING["task"] = asyncio.create_task(morning_job(ctx))
 
 
 # ---------- оголошення від власника ----------
@@ -1173,7 +1192,7 @@ async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 else:
                     text += "✅ Більше відключень за графіком немає"
                 await remind(ctx, due(users, en), f"on|{en.isoformat()}", str(st.date()), text, en)
-    await morning_job(ctx)
+    start_morning(ctx)
 
 
 async def remind(ctx, users, key: str, day: str, text: str, at: datetime | None = None) -> None:
