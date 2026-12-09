@@ -134,11 +134,13 @@ _last_send = 0.0
 
 
 async def _throttle() -> None:
+    """Не більше ~25 повідомлень на секунду (ліміт Telegram). Кожен виклик бронює власний «слот»."""
     global _last_send
-    wait = _last_send + _SEND_GAP - time.monotonic()
+    slot = max(time.monotonic(), _last_send + _SEND_GAP)
+    _last_send = slot
+    wait = slot - time.monotonic()
     if wait > 0:
         await asyncio.sleep(wait)
-    _last_send = time.monotonic()
 
 
 def is_night(now: datetime | None = None, wake: int = NIGHT_TO) -> bool:
@@ -211,9 +213,41 @@ async def send_schedule(ctx: ContextTypes.DEFAULT_TYPE, sub, header: str = "",
     extra = events_lines(sub, now)
     if extra:
         text += "\n\n" + "\n".join(extra)
+    ck = None
     if photos is None:
-        photos = await asyncio.to_thread(render_days, days, sub["grp"], now, db.get_created(key))
-    return await safe_send(ctx, sub["chat_id"], text, photos, kb_for(sub["chat_id"]), silent)
+        # одна й та сама картинка для всіх людей цієї черги — малюємо раз, далі шлемо file_id
+        ck = (key, str(now.date()), tuple(sorted(db.get_hashes(key).items())))
+        photos = PHOTO_CACHE.get(ck)
+        if photos is None:
+            photos = await asyncio.to_thread(render_days, days, sub["grp"], now, db.get_created(key))
+        else:
+            ck = None
+    ids = await safe_send(ctx, sub["chat_id"], text, photos, kb_for(sub["chat_id"]), silent)
+    if ck and photos and len(ids) == len(photos):
+        if len(PHOTO_CACHE) > 500:
+            PHOTO_CACHE.clear()
+        PHOTO_CACHE[ck] = ids
+    return ids
+
+
+PHOTO_CACHE: dict = {}
+_ADDR_LOCKS: dict = defaultdict(asyncio.Lock)
+
+
+async def ensure_addr(sub) -> None:
+    """Графік черги беремо з бази (його кожні 10 хв оновлює перевірка сайту). На сайт ідемо лише тоді,
+    коли цієї черги ще немає в базі — так тисячі натискань «Графік» не навантажують сайт обленерго,
+    а зміни графіка завжди помічає й розсилає саме фонова перевірка."""
+    key = db.key_of(sub)
+    if db.has_addr(key):
+        return
+    async with _ADDR_LOCKS[key]:
+        if db.has_addr(key):
+            return
+        try:
+            await refresh_addr(sub["city_id"], sub["street_id"], sub["building"], sub["grp"])
+        except ToeApiError as e:
+            log.warning("first schedule fetch: %s", e)
 
 
 def short_label(sub) -> str:
@@ -425,10 +459,7 @@ async def finish(update: Update, ctx: ContextTypes.DEFAULT_TYPE, house: dict) ->
             parse_mode=ParseMode.HTML, reply_markup=kb,
         )
     sub = db.sub(chat_id, sub_id)
-    try:
-        await refresh_addr(sub["city_id"], sub["street_id"], sub["building"], sub["grp"])
-    except ToeApiError as e:
-        log.warning("first schedule fetch: %s", e)
+    await ensure_addr(sub)
     await send_schedule(ctx, sub)
     return ConversationHandler.END
 
@@ -460,10 +491,7 @@ async def cancel_to_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
 # ---------- кнопки меню ----------
 async def show_one(ctx: ContextTypes.DEFAULT_TYPE, sub) -> None:
-    try:
-        await refresh_addr(sub["city_id"], sub["street_id"], sub["building"], sub["grp"])
-    except ToeApiError as e:
-        log.warning("manual refresh: %s", e)
+    await ensure_addr(sub)
     await send_schedule(ctx, sub)
 
 
@@ -983,20 +1011,41 @@ async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """Щохвилини: чи не настав час нагадати про вимкнення/увімкнення."""
     now = datetime.now(TZ)
     slack = timedelta(minutes=REMIND_SLACK_MIN)
-    lead = timedelta(minutes=max(REMIND_CHOICES)) + slack
-    leads: dict = {}
+    # налаштування всіх людей одним запитом (а не окремим запитом на кожного)
+    leads: dict = {r["chat_id"]: timedelta(minutes=int(r["remind_min"])) + slack
+                   for r in db.c.execute("SELECT chat_id, remind_min FROM accounts")}
+
+    def lead_of(u) -> timedelta:
+        if u["chat_id"] not in leads:
+            leads[u["chat_id"]] = timedelta(minutes=db.settings(u["chat_id"])["remind_min"]) + slack
+        return leads[u["chat_id"]]
+
+    # Скільки нагадувань припадає на один момент: якщо їх тисячі, починаємо розсилати раніше,
+    # щоб і останній у черзі отримав нагадування не пізніше обраних 15/30/60 хв.
+    by_addr = users_by_addr()
+    crowd: dict = defaultdict(int)
+    for key, users in by_addr.items():
+        days = db.get_days(key)
+        maybes = intervals(days, MAYBE)
+        for st, en in intervals(days, OFF):
+            early = next((a for a, b in maybes if b == st), None)
+            for at in (early or st, en):
+                if now < at <= now + timedelta(hours=3):
+                    for u in users:
+                        crowd[(at, lead_of(u))] += 1
+    lead = timedelta(minutes=max(REMIND_CHOICES)) + slack + \
+        timedelta(seconds=max(crowd.values(), default=0) * _SEND_GAP * 1.2)
 
     def due(users: list, at: datetime) -> list:
         """Ті, кому вже час нагадати: кожен обрав своє «за скільки хвилин»."""
         out = []
         for u in users:
-            if u["chat_id"] not in leads:
-                leads[u["chat_id"]] = timedelta(minutes=db.settings(u["chat_id"])["remind_min"]) + slack
-            if at <= now + leads[u["chat_id"]]:
+            ahead = lead_of(u) + timedelta(seconds=crowd[(at, lead_of(u))] * _SEND_GAP * 1.2)
+            if at <= now + ahead:
                 out.append(u)
         return out
 
-    for key, users in users_by_addr().items():
+    for key, users in by_addr.items():
         days = db.get_days(key)
         offs = intervals(days, OFF)
         maybes = intervals(days, MAYBE)
@@ -1007,20 +1056,18 @@ async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
             late = next((b for a, b in maybes if a == en), None)
             warn_at = early or st
             if now < warn_at <= now + lead and due(users, warn_at):
-                mins = max(1, round((warn_at - now).total_seconds() / 60))
                 d = str(st.date())
                 day_total = sum(minutes_between(a, b) for a, b in intervals({d: days.get(d, {})}, OFF))
                 verb = "можуть вимкнути" if early else "вимкнуть"
-                text = (f"⚠️ <b>Через {mins} хв {verb} світло</b>\n\n"
+                text = (f"⚠️ <b>Через {{MINS}} хв {verb} світло</b>\n\n"
                         f"🔴 Світла не буде <b>{fmt_range(st, en)}</b>\n")
                 if early or late:
                     text += f"🟡 Можливо {fmt_range(early or st, late or en)}\n"
                 text += (f"⏱ Тривалість: <b>{dur}</b>\n"
                          f"📊 Загалом за {st.strftime('%d.%m')}: {fmt_dur(day_total)} без світла")
-                await remind(ctx, due(users, warn_at), f"off|{st.isoformat()}", str(st.date()), text)
+                await remind(ctx, due(users, warn_at), f"off|{st.isoformat()}", str(st.date()), text, warn_at)
             if now < en <= now + lead and due(users, en):
-                mins = max(1, round((en - now).total_seconds() / 60))
-                text = (f"💡 <b>Через {mins} хв увімкнуть світло</b> (о {en.strftime('%H:%M')})\n\n"
+                text = (f"💡 <b>Через {{MINS}} хв увімкнуть світло</b> (о {en.strftime('%H:%M')})\n\n"
                         f"🔴 Не було світла {fmt_range(st, en)} — {dur}\n")
                 if idx + 1 < len(offs):
                     ns, ne = offs[idx + 1]
@@ -1032,17 +1079,20 @@ async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                     text += "ℹ️ Графік на наступну добу ще не опубліковано"
                 else:
                     text += "✅ Більше відключень за графіком немає"
-                await remind(ctx, due(users, en), f"on|{en.isoformat()}", str(st.date()), text)
+                await remind(ctx, due(users, en), f"on|{en.isoformat()}", str(st.date()), text, en)
     await morning_job(ctx)
 
 
-async def remind(ctx, users, key: str, day: str, text: str) -> None:
+async def remind(ctx, users, key: str, day: str, text: str, at: datetime | None = None) -> None:
     for u in users:
         k = f"{u['id']}|{key}"
         if not db.was_sent(u["chat_id"], k):
             db.mark_sent(u["chat_id"], k, day)
             addr = f"📍 {html.escape(u['address'])} (черга {html.escape(u['grp'])})"
-            await safe_send(ctx, u["chat_id"], f"{text}\n\n{addr}", silent=quiet_for(u["chat_id"]))
+            # хвилини рахуємо в момент відправки — при великій розсилці вони різні для різних людей
+            mins = max(1, round((at - datetime.now(TZ)).total_seconds() / 60)) if at else 0
+            await safe_send(ctx, u["chat_id"], f"{text.replace('{MINS}', str(mins))}\n\n{addr}",
+                            silent=quiet_for(u["chat_id"]))
 
 
 async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1301,10 +1351,7 @@ async def finish_group(ctx, chat_id: int, gid: int, sub_id, why: str, address: s
                  "планові й аварійні відключення (вночі — без звуку).",
         parse_mode=ParseMode.HTML, reply_markup=kb)
     sub = db.sub(gid, sub_id)
-    try:
-        await refresh_addr(sub["city_id"], sub["street_id"], sub["building"], sub["grp"])
-    except ToeApiError as e:
-        log.warning("first schedule fetch: %s", e)
+    await ensure_addr(sub)
     await send_schedule(ctx, sub, "👋 Тепер я надсилатиму сюди графік відключень і нагадування.")
     text, pkb = group_panel_view(gid, await _group_title(ctx.bot, gid))
     await ctx.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=pkb)
