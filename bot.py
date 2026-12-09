@@ -4,6 +4,7 @@
 """
 import asyncio
 import html
+import json
 import logging
 import os
 import re
@@ -738,6 +739,8 @@ async def poll_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     db.cleanup(str(now.date() - timedelta(days=1)))
     ok = failed = 0
     last_err = ""
+    urgent = []
+    # 1) спершу швидко перевіряємо всі черги (≈12 запитів), розсилка — потім
     for key, users in users_by_addr().items():
         u0 = users[0]
         try:
@@ -749,26 +752,116 @@ async def poll_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
             last_err = str(e)
             continue
         if changes:
-            header = "\n".join(
-                ("📢 <b>Опубліковано графік на " if kind == "new" else "🔄 <b>Змінився графік на ")
-                + html.escape(day_title(day, now.date())) + "</b>"
-                for day, kind in changes
-            )
-            log.info("Зміни для %s: %s — розсилаю %s користувачам", key, changes, len(users))
-            # одна картинка на чергу: малюємо раз, завантажуємо раз, далі шлемо за file_id
-            photos = await asyncio.to_thread(render_days, db.get_days(key), users[0]["grp"],
-                                             datetime.now(TZ), db.get_created(key))
-            for u in users:
-                ids = await send_schedule(ctx, u, header, photos, silent=quiet_for(u["chat_id"]))
-                if ids and len(ids) == len(photos) and photos and isinstance(photos[0], bytes):
-                    photos = ids
+            item = queue_broadcast(key, changes, now)
+            if item["urgent"]:
+                urgent.append(item)
         await asyncio.sleep(1)  # не навантажуємо сайт обленерго
+    # 2) термінове (зміни на сьогодні / найближчі години) — одразу, решта (графік на завтра) — у фоні
+    for item in urgent:
+        await deliver_broadcast(ctx, item)
+    start_backlog(ctx)
     await site_health(ctx.bot, ok, failed, last_err)
     try:
         await events_job(ctx)
     except Exception as e:  # планові/аварійні — додаткова функція, не повинна ламати основну
         log.warning("events_job: %s", e)
     await update_live_counter(ctx.bot)
+
+
+# ---------- розсилка змін графіка: спершу термінове ----------
+URGENT_HOURS = 6       # зміна, що зачіпає найближчі 6 год (або сьогоднішній день), — термінова
+_URGENT_ACTIVE = [0]   # поки йде термінова розсилка чи нагадування, фонова розсилка чекає
+_BACKLOG: dict = {"task": None}
+
+
+def queue_broadcast(key: str, changes: list, now: datetime) -> dict:
+    """Записує розсилку в базу (щоб вона не загубилася, навіть якщо бот перезапуститься посередині)."""
+    days = db.get_days(key)
+    hashes = db.get_hashes(key)
+    soon = now + timedelta(hours=URGENT_HOURS)
+    urgent = any(day <= str(now.date()) or any(st < soon for st, _ in intervals({day: days.get(day, {})}, OFF))
+                 for day, _ in changes)
+    item = {
+        "key": key,
+        "sig": key + "|" + ",".join(f"{d}:{hashes.get(d, '')}" for d, _ in changes),
+        "day": max(d for d, _ in changes),
+        "urgent": urgent,
+        "header": "\n".join(
+            ("📢 <b>Опубліковано графік на " if kind == "new" else "🔄 <b>Змінився графік на ")
+            + html.escape(day_title(day, now.date())) + "</b>"
+            for day, kind in changes),
+    }
+    db.meta_set("bcast:" + item["sig"], json.dumps(item, ensure_ascii=False))
+    log.info("Зміни для %s: %s (%s)", key, changes, "терміново" if urgent else "у фоні")
+    return item
+
+
+async def deliver_broadcast(ctx, item: dict) -> None:
+    """Розсилає зміну всім людям черги. Кому вже надіслано — пропускає (можна безпечно продовжити)."""
+    key, sk = item["key"], "chg|" + item["sig"]
+    users = users_by_addr().get(key, [])
+    photos = None
+    if item["urgent"]:
+        _URGENT_ACTIVE[0] += 1
+    try:
+        for u in users:
+            if not item["urgent"]:
+                while _URGENT_ACTIVE[0]:
+                    await asyncio.sleep(0.5)
+            if db.was_sent(u["chat_id"], sk):
+                continue
+            db.mark_sent(u["chat_id"], sk, item["day"])
+            if photos is None:  # одна картинка на чергу: малюємо раз, далі шлемо за file_id
+                photos = await asyncio.to_thread(render_days, db.get_days(key), u["grp"],
+                                                 datetime.now(TZ), db.get_created(key))
+            try:
+                ids = await send_schedule(ctx, u, item["header"], photos, silent=quiet_for(u["chat_id"]))
+            except asyncio.CancelledError:  # перезапуск посеред відправки — цій людині надішле наступний запуск
+                db.c.execute("DELETE FROM sent WHERE chat_id=? AND key=?", (u["chat_id"], sk))
+                db.c.commit()
+                raise
+            if ids and photos and len(ids) == len(photos) and isinstance(photos[0], bytes):
+                photos = ids
+    finally:
+        if item["urgent"]:
+            _URGENT_ACTIVE[0] -= 1
+    db.c.execute("DELETE FROM meta WHERE key=?", ("bcast:" + item["sig"],))
+    db.c.commit()
+
+
+async def _backlog(ctx) -> None:
+    while True:
+        rows = db.c.execute("SELECT key, value FROM meta WHERE key LIKE 'bcast:%' ORDER BY rowid").fetchall()
+        if not rows:
+            return
+        for r in rows:
+            try:
+                item = json.loads(r["value"])
+            except ValueError:
+                item = None
+            if not item or item.get("day", "") < str(datetime.now(TZ).date()):
+                db.c.execute("DELETE FROM meta WHERE key=?", (r["key"],))  # застаріле
+                db.c.commit()
+                continue
+            item["urgent"] = False
+            await deliver_broadcast(ctx, item)
+
+
+def start_backlog(ctx) -> None:
+    """Фонова розсилка (графік на завтра тощо). Продовжується і після перезапуску бота."""
+    t = _BACKLOG["task"]
+    if t is not None and not t.done():
+        return
+    if not db.c.execute("SELECT 1 FROM meta WHERE key LIKE 'bcast:%' LIMIT 1").fetchone():
+        return
+    _BACKLOG["task"] = asyncio.create_task(_backlog(ctx))
+
+
+def stop_backlog() -> None:
+    """Перед перезапуском: фонову розсилку не чекаємо — наступний запуск продовжить її з того ж місця."""
+    t = _BACKLOG["task"]
+    if t is not None and not t.done():
+        t.cancel()
 
 
 # ---------- планові роботи та аварійні відключення ----------
@@ -1084,6 +1177,14 @@ async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def remind(ctx, users, key: str, day: str, text: str, at: datetime | None = None) -> None:
+    _URGENT_ACTIVE[0] += 1  # нагадування важливіші за фонову розсилку
+    try:
+        await _remind(ctx, users, key, day, text, at)
+    finally:
+        _URGENT_ACTIVE[0] -= 1
+
+
+async def _remind(ctx, users, key: str, day: str, text: str, at: datetime | None = None) -> None:
     for u in users:
         k = f"{u['id']}|{key}"
         if not db.was_sent(u["chat_id"], k):
