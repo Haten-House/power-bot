@@ -26,6 +26,7 @@ import bot  # noqa: E402
 
 log = logging.getLogger("run_once")
 RUN_SECONDS = int(float(os.environ.get("RUN_MINUTES", "8")) * 60)
+MAX_PARALLEL = 20  # скільки людей бот обслуговує одночасно
 GAP_ALERT_MIN = 15  # перерва в роботі довша за це — повідомити власника
 
 
@@ -78,6 +79,18 @@ async def main() -> None:
         next_remind = 0.0
         next_poll = 0.0
         poll_task = remind_task = None
+        chat_tasks: dict = {}  # останнє завдання кожного чату
+        slots = asyncio.Semaphore(MAX_PARALLEL)
+
+        async def handle(u, prev):
+            # різні люди обробляються одночасно, а повідомлення однієї людини — строго по черзі
+            if prev is not None:
+                await asyncio.gather(prev, return_exceptions=True)
+            async with slots:
+                try:
+                    await app.process_update(u)
+                except Exception:  # помилка однієї людини не зупиняє інших
+                    log.exception("process_update")
         while time.monotonic() < deadline:
             now = time.monotonic()
             # перевірка сайту й нагадування йдуть у фоні — бот тим часом відповідає на повідомлення
@@ -101,11 +114,17 @@ async def main() -> None:
                 continue
             for u in updates:
                 offset = u.update_id + 1
-                await app.process_update(u)
+                chat = getattr(u, "effective_chat", None)
+                cid = chat.id if chat else 0
+                chat_tasks[cid] = asyncio.create_task(handle(u, chat_tasks.get(cid)))
+            for cid in [c for c, t in chat_tasks.items() if t.done()]:
+                del chat_tasks[cid]
             if updates:
                 await app.update_persistence()
 
         # даємо фоновим завданням (напр. розсилці) завершитися, перш ніж зберегти стан
+        if chat_tasks:  # спершу дати відповіді всім, хто встиг написати
+            await asyncio.wait(list(chat_tasks.values()), timeout=120)
         pending = [t for t in (poll_task, remind_task, *bot.BG_TASKS) if t and not t.done()]
         if pending:
             await asyncio.wait(pending, timeout=600)
