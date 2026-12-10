@@ -161,3 +161,36 @@ def test_addresses_view():
     text, kb = bot.addresses_view(2, "toe_grafik_bot")
     data = str(kb.to_dict())
     assert "Ваші адреси" in text and "Степана Бандери 84" in data and "➕ Додати адресу" in data
+
+
+def test_site_down_note_in_schedule(clock, site, ctx, tg):
+    sub = add_user(2)
+    site.days["4.1"] = {TODAY: day_times(off=[("14:00", "18:00")])}
+    run(bot.poll_job(ctx))  # 12:00 — сайт працює
+    site.down = True
+    clock.set(2026, 12, 10, 12, 10)
+    run(bot.poll_job(ctx))  # 12:10 — перша невдача
+    clock.set(2026, 12, 10, 12, 20)
+    run(bot.show_one(ctx, sub))
+    assert "не відповідає" not in tg.texts(2)[-1]  # 10 хв — ще не страшно, людей не лякаємо
+    clock.set(2026, 12, 10, 12, 30)
+    run(bot.show_one(ctx, sub))
+    assert "Сайт обленерго не відповідає з 12:10, тож графік показано станом на 12:00" in tg.texts(2)[-1]
+    site.down = False
+    clock.set(2026, 12, 10, 12, 40)
+    run(bot.poll_job(ctx))
+    run(bot.show_one(ctx, sub))
+    assert "не відповідає" not in tg.texts(2)[-1]
+
+
+def test_site_down_note_in_morning(clock, site, ctx, tg):
+    add_user(2)
+    site.days["4.1"] = {TODAY: day_times()}
+    clock.set(2026, 12, 10, 6, 0)
+    run(bot.poll_job(ctx))
+    site.down = True
+    clock.set(2026, 12, 10, 6, 10)
+    run(bot.poll_job(ctx))
+    clock.set(2026, 12, 10, 7, 5)
+    run(bot.morning_job(ctx))
+    assert "Сайт обленерго не відповідає з 06:10" in tg.texts(2)[-1]

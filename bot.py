@@ -214,6 +214,9 @@ async def send_schedule(ctx: ContextTypes.DEFAULT_TYPE, sub, header: str = "",
     extra = events_lines(sub, now)
     if extra:
         text += "\n\n" + "\n".join(extra)
+    note = site_down_note(now)
+    if note:
+        text += "\n\n" + note
     ck = None
     if photos is None:
         # одна й та сама картинка для всіх людей цієї черги — малюємо раз, далі шлемо file_id
@@ -980,6 +983,9 @@ async def morning_job(ctx) -> None:
                     block.append("🟢 Відключень не заплановано")
             block += events_lines(sub, now)
             parts.append("\n".join(block))
+        note = site_down_note(now)
+        if note:
+            parts.append(note)
         try:
             await safe_send(ctx, acc["chat_id"], "\n\n".join(parts), silent=True)
         except asyncio.CancelledError:  # перезапуск — цій людині надішле наступний запуск
@@ -1073,6 +1079,26 @@ async def bc_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
 # ---------- сповіщення власнику про збої ----------
 SITE_DOWN_ALERT_MIN = 30
+SITE_DOWN_NOTE_MIN = 20  # з цього моменту людям у графіку пишемо, що дані можуть бути застарілими
+
+
+def _hm(t: datetime, now: datetime) -> str:
+    return t.strftime("%H:%M") if t.date() == now.date() else t.strftime("%d.%m %H:%M")
+
+
+def site_down_note(now: datetime) -> str:
+    """Рядок для графіка, якщо сайт обленерго давно не відповідає (інакше порожньо)."""
+    down_since = db.meta_get("site_down_since")
+    if not down_since:
+        return ""
+    since = datetime.fromisoformat(down_since)
+    if now - since < timedelta(minutes=SITE_DOWN_NOTE_MIN):
+        return ""
+    text = f"⚠️ <i>Сайт обленерго не відповідає з {_hm(since, now)}"
+    ok_at = db.meta_get("site_ok_at")
+    if ok_at:
+        text += f", тож графік показано станом на {_hm(datetime.fromisoformat(ok_at), now)}"
+    return text + ". Він міг змінитися.</i>"
 
 
 async def alert_admin(bot, text: str, key: str = "", every_min: int = 0) -> None:
@@ -1110,6 +1136,7 @@ async def site_health(bot, ok: int, failed: int, last_err: str) -> None:
                                    "Користувачі бачать останній збережений графік.\n"
                                    f"<code>{html.escape(last_err[:200])}</code>")
     elif ok:
+        db.meta_set("site_ok_at", now.isoformat())
         if db.meta_get("site_down_alerted"):
             since = datetime.fromisoformat(down_since) if down_since else now
             await alert_admin(bot, f"✅ Сайт обленерго знову відповідає (не працював "
