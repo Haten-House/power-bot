@@ -1345,8 +1345,13 @@ def build_app(persistence=None) -> Application:
 
 
 def main() -> None:
-    """Звичайний режим: бот працює постійно (на ПК або сервері)."""
-    app = build_app()
+    """Звичайний режим: бот працює постійно (на ПК або сервері).
+
+    Незавершені діалоги (введення адреси) зберігаються поруч із базою, щоб пережити перезапуск —
+    так само, як на GitHub (state/conversations.pickle)."""
+    from telegram.ext import PicklePersistence
+    state_dir = os.path.dirname(os.path.abspath(DB_PATH))
+    app = build_app(PicklePersistence(os.path.join(state_dir, "conversations.pickle")))
     app.job_queue.run_repeating(poll_job, interval=CHECK_INTERVAL_MIN * 60, first=15)
     app.job_queue.run_repeating(remind_job, interval=60, first=30)
     log.info("Бот запущено: перевірка графіка кожні %s хв, нагадування за %s хв",

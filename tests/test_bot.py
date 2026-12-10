@@ -194,3 +194,18 @@ def test_site_down_note_in_morning(clock, site, ctx, tg):
     clock.set(2026, 12, 10, 7, 5)
     run(bot.morning_job(ctx))
     assert "Сайт обленерго не відповідає з 06:10" in tg.texts(2)[-1]
+
+
+def test_server_mode_main(monkeypatch):
+    """Режим сервера (Docker): дві фонові задачі й збереження діалогів поруч із базою."""
+    from telegram.ext import Application
+    seen = {}
+
+    def fake_polling(self, **kw):
+        seen["jobs"] = len(self.job_queue.scheduler.get_jobs())
+        seen["pickle"] = str(self.persistence.filepath)
+
+    monkeypatch.setattr(Application, "run_polling", fake_polling)
+    bot.main()
+    assert seen["jobs"] == 2
+    assert seen["pickle"].endswith("conversations.pickle")
