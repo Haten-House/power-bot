@@ -1,0 +1,11 @@
+# Запуск на сервері однією командою:  docker compose up -d --build
+# Токен — у файлі .env поруч (BOT_TOKEN=...), база — у папці ./state
+services:
+  bot:
+    build: .
+    restart: always
+    env_file: .env
+    environment:
+      DB_PATH: /app/state/bot.db  # завжди в томі, навіть якщо в .env вказано інше
+    volumes:
+      - ./state:/app/state

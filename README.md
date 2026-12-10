@@ -41,12 +41,28 @@ Telegram-бот бере графік з офіційного сайту https:/
 
 Бот працює, поки відкрите вікно з `python bot.py`. Щоб сповіщення приходили цілодобово, комп'ютер має бути ввімкнений (або див. пункт 3).
 
-## 3. Власний сервер (за бажанням)
-Будь-який VPS з Linux (Hetzner, Oracle Free Tier, DigitalOcean тощо):
-```
-docker build -t toe-bot .
-docker run -d --restart=always --env-file .env -v $(pwd)/data:/app/data -e DB_PATH=/app/data/bot.db --name toe-bot toe-bot
-```
+## 3. Власний сервер (запасний план)
+Якщо GitHub Actions стане недоступним або користувачів стане тисячі, бота можна перенести на будь-який VPS з Linux і Docker (Hetzner, Oracle Free Tier, DigitalOcean тощо) разом з усіма користувачами й налаштуваннями. Займає близько пів години.
+
+> ⚠️ Бот має працювати **лише в одному місці**. Якщо одночасно працюватимуть GitHub і сервер, люди отримуватимуть кожне повідомлення двічі, а Telegram повертатиме помилки.
+
+1. **Зупинити бота на GitHub.** Actions → відкрити запуск «Power outage bot», що зараз працює → **Cancel workflow**. Дочекатися, поки він завершиться (1–2 хв): на завершення він сам збереже свіжу резервну копію. Одразу після цього: Actions → «Power outage bot» → «⋯» → **Disable workflow** (саме в такому порядку: запуск, що завершується, вмикає розклад знову). Якщо за цей час встиг стартувати новий запуск, скасуйте й його і беріть копію з нього.
+2. **Забрати базу.** У цьому ж запуску внизу, в розділі **Artifacts**, завантажити `backup-РРРР-ММ-ДД` і розпакувати zip. Всередині буде `state.enc`.
+3. **На сервері:**
+   ```
+   git clone https://github.com/Haten-House/power-bot.git && cd power-bot
+   # скопіюйте сюди state.enc, потім розшифруйте його токеном бота:
+   read -s -p "BOT_TOKEN: " KEY; export KEY
+   openssl enc -d -aes-256-cbc -pbkdf2 -pass env:KEY -in state.enc | tar xz   # з'явиться папка state/
+   echo "BOT_TOKEN=$KEY" > .env && chmod 600 .env && unset KEY
+   docker compose up -d --build
+   docker compose logs -f   # має бути «Бот запущено»
+   ```
+4. Написати боту «📅 Графік», щоб перевірити, що адреси на місці.
+
+**Повернутися на GitHub:** `docker compose down`, потім на GitHub **Enable workflow** → **Run workflow**. (Зміни, зроблені на сервері, при цьому не переносяться: GitHub візьме свою останню копію.)
+
+**Оновити бота на сервері:** `git pull && docker compose up -d --build`.
 
 ## Команди
 | Команда / кнопка | Що робить |
@@ -73,6 +89,8 @@ docker run -d --restart=always --env-file .env -v $(pwd)/data:/app/data -e DB_PA
 | `db.py` | база SQLite: користувачі, графіки, надіслані нагадування |
 | `run_once.py` | режим для GitHub: бот працює кілька хвилин і завершується |
 | `.github/workflows/bot.yml` | розклад запусків на GitHub, збереження стану |
+| `.github/workflows/tests.yml`, `tests/` | автоматичні тести: запускаються на кожну зміну коду |
+| `Dockerfile`, `docker-compose.yml` | запуск на власному сервері |
 
 ## Важливо
 - Бот використовує **внутрішнє (неофіційне) API** сайту — те саме, яке використовує сам сайт. Якщо обленерго його змінить, бот може перестати отримувати дані; помилки видно в консолі.
