@@ -19,8 +19,22 @@ os.environ["DB_PATH"] = os.path.join(_TMP, "bot.db")
 os.chdir(_TMP)  # щоб бот не прочитав чийсь справжній .env
 
 import bot  # noqa: E402
+import common  # noqa: E402
+import handlers  # noqa: E402
+import jobs  # noqa: E402
 import run_once  # noqa: E402
+import views  # noqa: E402
 from schedule import TZ  # noqa: E402
+
+MODULES = [bot, common, views, jobs, handlers, run_once]
+
+
+def patch_everywhere(monkeypatch, name: str, value) -> None:
+    """Підміняє name в усіх модулях бота, де воно є (код розкладено по кількох файлах)."""
+    for m in MODULES:
+        if hasattr(m, name):
+            monkeypatch.setattr(m, name, value)
+
 
 TABLES = ["accounts", "subs", "schedules", "addrs", "events", "meta", "sent"]
 ADMIN = 1000
@@ -54,8 +68,7 @@ class Clock:
             def now(cls, tz=None):
                 return clock.now if tz else clock.now.replace(tzinfo=None)
 
-        monkeypatch.setattr(bot, "datetime", FakeDT)
-        monkeypatch.setattr(run_once, "datetime", FakeDT)
+        patch_everywhere(monkeypatch, "datetime", FakeDT)
 
     def set(self, *a):
         self.now = kyiv(*a)
@@ -122,6 +135,19 @@ class FakeApi:
             raise ToeApiError("HTTP 502 /a_gpv_g: Bad Gateway")
         return {d: {"times": t, "created": f"{d}T08:00:00+00:00"} for d, t in self.days.get(group, {}).items()}
 
+    async def search_cities(self, name):
+        return [{"id": 1, "name": "Тернопіль", "otg": {"name": "Тернопільська"}}] if "терн" in name.lower() else []
+
+    async def streets(self, city_id):
+        return [{"id": 20, "name": "вул. Степана Бандери"}, {"id": 21, "name": "вул. Шевченка"}]
+
+    async def buildings(self, city_id, street_id):
+        return [{"buildingName": "84", "chergGpv": "4"}, {"buildingName": "84а", "chergGpv": "4"},
+                {"buildingName": "9", "chergGpv": "Не входить"}]
+
+    async def building_groups(self, city_id, street_id, building):
+        return [{"chergGpv": "4.1"}]
+
     async def planned(self, city_id, street_id, days=7):
         return []
 
@@ -141,7 +167,7 @@ def clean(monkeypatch):
     bot._URGENT_ACTIVE[0] = 0
     bot._BACKLOG["task"] = None
     bot._MORNING["task"] = None
-    monkeypatch.setattr(bot, "_SEND_GAP", 0.0)
+    patch_everywhere(monkeypatch, "_SEND_GAP", 0.0)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(asyncio, "sleep", lambda s, *a: real_sleep(0))  # паузи «щоб не навантажувати сайт»
     bot.db.register(ADMIN, "2026-12-01")  # власник бота — найперший користувач
@@ -166,7 +192,7 @@ def ctx(tg):
 @pytest.fixture
 def site(monkeypatch):
     s = FakeApi()
-    monkeypatch.setattr(bot, "api", s)
+    patch_everywhere(monkeypatch, "api", s)
     return s
 
 
