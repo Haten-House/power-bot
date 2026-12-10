@@ -1181,29 +1181,51 @@ async def remind_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
             if now < en <= now + lead and due(users, en):
                 text = (f"💡 <b>Через {{MINS}} хв увімкнуть світло</b> (о {en.strftime('%H:%M')})\n\n"
                         f"🔴 Не було світла {fmt_range(st, en)} — {dur}\n")
-                if idx + 1 < len(offs):
-                    ns, ne = offs[idx + 1]
-                    text += (f"➡️ Наступне відключення: <b>{fmt_range(ns, ne)}</b> "
-                             f"({fmt_dur(minutes_between(ns, ne))})")
-                    if ns.date() != en.date():
-                        text += f", {ns.strftime('%d.%m')}"
-                elif str(en.date()) not in days:
-                    text += "ℹ️ Графік на наступну добу ще не опубліковано"
-                else:
-                    text += "✅ Більше відключень за графіком немає"
+                text += next_off_line(offs, idx, en, days)
                 await remind(ctx, due(users, en), f"on|{en.isoformat()}", str(st.date()), text, en)
+            # момент увімкнення за графіком — коротке тихе повідомлення, щоб останнім у чаті було «світло є»
+            if en <= now < en + timedelta(minutes=ON_NOW_WINDOW_MIN):
+                text = f"🟢 <b>За графіком світло вже мало з'явитися</b> (о {en.strftime('%H:%M')})"
+                if late:
+                    text += f"\n🟡 Можливо, увімкнуть пізніше — до {late.strftime('%H:%M')}"
+                if idx + 1 < len(offs):  # скільки триматиметься світло до наступного (можливого) вимкнення
+                    ns = offs[idx + 1][0]
+                    maybe_at = next((a for a, b in maybes if b == ns), None)
+                    when = ns.strftime("%H:%M") + ("" if ns.date() == en.date() else f" {ns.strftime('%d.%m')}")
+                    text += f"\n💡 Світло буде <b>{fmt_dur(minutes_between(late or en, ns))}</b> — до {when}"
+                    if maybe_at:
+                        text += f" (можливо, лише до {maybe_at.strftime('%H:%M')})"
+                text += "\n" + next_off_line(offs, idx, en, days)
+                await remind(ctx, users, f"onnow|{en.isoformat()}", str(en.date()), text, silent=True)
     start_morning(ctx)
 
 
-async def remind(ctx, users, key: str, day: str, text: str, at: datetime | None = None) -> None:
+ON_NOW_WINDOW_MIN = 10  # якщо бот був вимкнений довше — старе «світло з'явилося» вже не шлемо
+
+
+def next_off_line(offs: list, idx: int, en: datetime, days: dict) -> str:
+    if idx + 1 < len(offs):
+        ns, ne = offs[idx + 1]
+        line = f"➡️ Наступне відключення: <b>{fmt_range(ns, ne)}</b> ({fmt_dur(minutes_between(ns, ne))})"
+        if ns.date() != en.date():
+            line += f", {ns.strftime('%d.%m')}"
+        return line
+    if str(en.date()) not in days:
+        return "ℹ️ Графік на наступну добу ще не опубліковано"
+    return "✅ Більше відключень за графіком немає"
+
+
+async def remind(ctx, users, key: str, day: str, text: str, at: datetime | None = None,
+                 silent: bool = False) -> None:
     _URGENT_ACTIVE[0] += 1  # нагадування важливіші за фонову розсилку
     try:
-        await _remind(ctx, users, key, day, text, at)
+        await _remind(ctx, users, key, day, text, at, silent)
     finally:
         _URGENT_ACTIVE[0] -= 1
 
 
-async def _remind(ctx, users, key: str, day: str, text: str, at: datetime | None = None) -> None:
+async def _remind(ctx, users, key: str, day: str, text: str, at: datetime | None = None,
+                  silent: bool = False) -> None:
     for u in users:
         k = f"{u['id']}|{key}"
         if not db.was_sent(u["chat_id"], k):
@@ -1212,7 +1234,7 @@ async def _remind(ctx, users, key: str, day: str, text: str, at: datetime | None
             # хвилини рахуємо в момент відправки — при великій розсилці вони різні для різних людей
             mins = max(1, round((at - datetime.now(TZ)).total_seconds() / 60)) if at else 0
             await safe_send(ctx, u["chat_id"], f"{text.replace('{MINS}', str(mins))}\n\n{addr}",
-                            silent=quiet_for(u["chat_id"]))
+                            silent=silent or quiet_for(u["chat_id"]))
 
 
 async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
