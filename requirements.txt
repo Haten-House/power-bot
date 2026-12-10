@@ -1,4 +1,32 @@
-python-telegram-bot[job-queue]>=21.6,<23
-aiohttp>=3.9
-matplotlib>=3.8
-tzdata>=2024.1
+# Точні версії: бот щоразу встановлює саме їх, тож новий випуск бібліотеки не зламає його несподівано.
+# Оновлювати свідомо: змінити версію тут → тести (вкладка Actions → «Тести») мають бути зелені.
+python-telegram-bot[job-queue]==22.8
+aiohttp==3.14.5
+matplotlib==3.11.2
+pillow==13.0.0
+tzdata==2026.6
+# залежності бібліотек вище (теж закріплені)
+aiohappyeyeballs==2.7.1
+aiosignal==1.4.0
+anyio==4.16.0
+APScheduler==3.11.3
+attrs==26.1.0
+certifi==2026.11.20
+contourpy==1.4.0
+cycler==0.12.1
+fonttools==4.69.1
+frozenlist==1.8.0
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.21
+kiwisolver==1.5.1
+multidict==7.2.1
+numpy==2.5.5
+packaging==26.4
+propcache==0.5.4
+pyparsing==3.3.3
+python-dateutil==4.0.0
+typing_extensions==4.16.0
+tzlocal==5.4.5
+yarl==1.25.1
