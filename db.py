@@ -5,6 +5,9 @@ from typing import Optional
 
 MAX_ADDRESSES = 5
 
+# Підписка «лише черга, без адреси»: city_id = street_id = 0, building = ''.
+GROUP_ONLY_ADDRESS = "Без адреси, черга обрана вручну"
+
 
 class DB:
     def __init__(self, path: str) -> None:
@@ -210,7 +213,7 @@ class DB:
     def active_streets(self) -> list:
         return self.c.execute(
             "SELECT DISTINCT s.city_id, s.street_id FROM subs s LEFT JOIN accounts a ON a.chat_id=s.chat_id "
-            "WHERE COALESCE(a.active, 1) = 1").fetchall()
+            "WHERE COALESCE(a.active, 1) = 1 AND s.city_id <> 0").fetchall()
 
     def put_events(self, events: list) -> None:
         for e in events:
@@ -236,8 +239,9 @@ class DB:
                 address: str) -> tuple[Optional[int], str]:
         """Повертає (id, '') або (id наявної/None, причина відмови)."""
         dup = self.c.execute(
-            "SELECT id FROM subs WHERE chat_id=? AND city_id=? AND street_id=? AND building=?",
-            (chat_id, city_id, street_id, building),
+            "SELECT id FROM subs WHERE chat_id=? AND city_id=? AND street_id=? AND building=? "
+            "AND (city_id <> 0 OR grp=?)",
+            (chat_id, city_id, street_id, building, grp),
         ).fetchone()
         if dup:
             return dup["id"], "dup"
@@ -250,6 +254,24 @@ class DB:
         )
         self.c.commit()
         return cur.lastrowid, ""
+
+    def ref_address(self, grp: str) -> Optional[tuple]:
+        """Справжня адреса, через яку можна взяти з сайту графік черги (сайт просить адресу в запиті).
+        Спершу — будь-яка адреса цієї черги, потім запам'ятована раніше, потім будь-яка інша."""
+        r = self.c.execute("SELECT city_id, street_id, building FROM subs WHERE grp=? AND city_id <> 0 "
+                           "ORDER BY id LIMIT 1", (grp,)).fetchone()
+        if r:
+            return r["city_id"], r["street_id"], r["building"]
+        saved = self.meta_get("ref|" + grp)
+        if saved:
+            try:
+                c, s, b = json.loads(saved)
+                return int(c), int(s), str(b)
+            except (ValueError, TypeError):
+                pass
+        r = self.c.execute("SELECT city_id, street_id, building FROM subs WHERE city_id <> 0 "
+                           "ORDER BY id LIMIT 1").fetchone()
+        return (r["city_id"], r["street_id"], r["building"]) if r else None
 
     def delete_sub(self, chat_id: int, sub_id: int) -> None:
         self.c.execute("DELETE FROM subs WHERE chat_id=? AND id=?", (chat_id, sub_id))

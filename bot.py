@@ -20,8 +20,9 @@ from common import (BOT_TOKEN, BTN_ADDRESS, BTN_BROADCAST, BTN_MUTE, BTN_SCHEDUL
                     REMIND_BEFORE_MIN, SETTINGS_TEXTS, STREET, api, log)
 from jobs import poll_job, remind_job
 from handlers import (BC_CONFIRM, BC_WAIT, bc_cancel, bc_confirm, bc_got, bc_start, cancel, cancel_to_menu,
-                      got_city, got_house, got_street, group_add, group_button, group_menu, help_cmd, mute,
-                      on_button, on_error, on_migrate, on_my_member, picked_city, picked_house, picked_street,
+                      back_to_address, got_city, got_house, got_street, group_add, group_button, group_menu, help_cmd, mute,
+                      on_button, on_error, on_migrate, on_my_member, pick_group, picked_city, picked_group,
+                      picked_house, picked_street,
                       settings_cmd, share_cmd, show_addresses, show_schedule, start, start_new, stats_cmd,
                       unmute)
 
@@ -71,10 +72,16 @@ def build_app(persistence=None) -> Application:
     conv = ConversationHandler(
         entry_points=[CommandHandler("start", start),
                       CallbackQueryHandler(start_new, pattern=r"^add$"),
-                      CallbackQueryHandler(group_add, pattern=r"^gadd:-?\d+$")],
+                      CallbackQueryHandler(group_add, pattern=r"^gadd:-?\d+$"),
+                      # кнопки «обрати чергу» зі старого повідомлення, коли діалог уже завершився
+                      CallbackQueryHandler(pick_group, pattern=r"^bygrp$"),
+                      CallbackQueryHandler(picked_group, pattern=r"^grp:\d{1,2}(\.\d{1,2})?$")],
         states={
             CITY: [MessageHandler(text & ~menu, got_city),
-                   CallbackQueryHandler(picked_city, pattern=r"^city:\d+$")],
+                   CallbackQueryHandler(picked_city, pattern=r"^city:\d+$"),
+                   CallbackQueryHandler(pick_group, pattern=r"^bygrp$"),
+                   CallbackQueryHandler(back_to_address, pattern=r"^byaddr$"),
+                   CallbackQueryHandler(picked_group, pattern=r"^grp:\d{1,2}(\.\d{1,2})?$")],
             STREET: [MessageHandler(text & ~menu, got_street),
                      CallbackQueryHandler(picked_street, pattern=r"^street:\d+$")],
             HOUSE: [MessageHandler(text & ~menu, got_house),

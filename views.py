@@ -1,5 +1,6 @@
 """Що бачить людина: графік для адреси, екрани «Адреси» й «Налаштування», планові/аварійні відключення."""
 import asyncio
+import json
 import re
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -23,7 +24,7 @@ async def send_schedule(ctx: ContextTypes.DEFAULT_TYPE, sub, header: str = "",
     key = db.key_of(sub)
     days = db.get_days(key)
     now = datetime.now(TZ)
-    text = (header + "\n\n" if header else "") + schedule_text(days, sub["address"], sub["grp"], now)
+    text = (header + "\n\n" if header else "") + schedule_text(days, sub["address"] if sub["city_id"] else "", sub["grp"], now)
     extra = events_lines(sub, now)
     if extra:
         text += "\n\n" + "\n".join(extra)
@@ -70,7 +71,9 @@ async def ensure_addr(sub) -> None:
 
 
 def short_label(sub) -> str:
-    """Коротка назва адреси для кнопки: 'Тернопіль, Степана Бандери 84'."""
+    """Коротка назва адреси для кнопки: 'Тернопіль, Степана Бандери 84' (або 'Черга 4.1' без адреси)."""
+    if not sub["city_id"]:
+        return f"Черга {sub['grp']}"
     city, _, rest = sub["address"].partition(", ")
     street = rest.rsplit(", буд.", 1)[0]
     street = re.sub(r"^(вул|просп|пров|бул|бульв|пл|наб)\.\s*", "", street)
@@ -80,7 +83,17 @@ def short_label(sub) -> str:
 async def refresh_addr(city_id: int, street_id: int, building: str, grp: str) -> list:
     """Тягне графік із сайту, зберігає. Повертає [(day, 'new'|'changed')] — що змінилося."""
     key = db.group_key(grp)
-    fresh = await api.schedule(city_id, street_id, building, grp)
+    if not city_id:  # черга без адреси — сайт однаково просить адресу, беремо будь-яку відому
+        ref = db.ref_address(grp)
+        if not ref:
+            raise ToeApiError(f"немає жодної адреси, щоб запитати графік черги {grp}")
+        city_id, street_id, building = ref
+        fresh = await api.schedule(city_id, street_id, building, grp)
+    else:
+        fresh = await api.schedule(city_id, street_id, building, grp)
+        ref = json.dumps([city_id, street_id, building], ensure_ascii=False)
+        if db.meta_get("ref|" + grp) != ref:
+            db.meta_set("ref|" + grp, ref)
     first = not db.has_addr(key)
     old = db.get_hashes(key)
     today = str(datetime.now(TZ).date())

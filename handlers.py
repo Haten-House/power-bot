@@ -9,7 +9,7 @@ from telegram.constants import ParseMode
 from telegram.error import Forbidden, RetryAfter, TelegramError
 from telegram.ext import ContextTypes, ConversationHandler
 
-from db import MAX_ADDRESSES
+from db import GROUP_ONLY_ADDRESS, MAX_ADDRESSES
 from schedule import TZ
 from toe_api import ToeApiError, not_in_schedule, resolve_group
 
@@ -21,6 +21,19 @@ from views import (REMIND_CHOICES, WAKE_CHOICES, addresses_view, ensure_addr, se
 
 
 # ---------- реєстрація адреси ----------
+# Черги Тернопільобленерго (з підчергами). Адресу можна не вводити, а одразу обрати чергу.
+GROUPS = tuple(f"{q}.{p}" for q in range(1, 7) for p in (1, 2))
+
+
+def by_group_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⚡ Знаю свою чергу, без адреси", callback_data="bygrp")]])
+
+
+def known_groups() -> list:
+    extra = {r["grp"] for r in db.c.execute("SELECT DISTINCT grp FROM subs")} - set(GROUPS)
+    return list(GROUPS) + sorted(g for g in extra if re.fullmatch(r"\d{1,2}(\.\d{1,2})?", g))
+
+
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     chat_id = update.effective_chat.id
     ctx.user_data.clear()
@@ -44,8 +57,9 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         "👋 Я повідомлятиму перед вимкненням і увімкненням світла за графіком "
         "Тернопільобленерго, про зміни в графіку, а також про планові й аварійні відключення "
         f"саме на вашому будинку. Можна додати до {MAX_ADDRESSES} адрес.\n\n"
-        "🏙 Напишіть назву вашого населеного пункту (напр. <b>Тернопіль</b>):",
-        parse_mode=ParseMode.HTML,
+        "🏙 Напишіть назву вашого населеного пункту (напр. <b>Тернопіль</b>):\n\n"
+        "<i>Не хочете вводити адресу? Якщо знаєте свою чергу, натисніть кнопку нижче.</i>",
+        parse_mode=ParseMode.HTML, reply_markup=by_group_kb(),
     )
     return CITY
 
@@ -179,7 +193,50 @@ async def finish(update: Update, ctx: ContextTypes.DEFAULT_TYPE, house: dict) ->
     groups = await api.building_groups(city["id"], street["id"], building)
     grp = resolve_group(house, groups)
     address = f"{city.get('name')}, {street.get('name')}, буд. {building}"
-    sub_id, why = db.add_sub(target, city["id"], street["id"], building, grp, address)
+    return await save_sub(ctx, chat_id, target, city["id"], street["id"], building, grp, address)
+
+
+async def pick_group(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    """«⚡ Знаю свою чергу» — показуємо кнопки з чергами замість введення адреси."""
+    q = update.callback_query
+    await q.answer()
+    groups = known_groups()
+    rows = [[InlineKeyboardButton(f"⚡ {g}", callback_data=f"grp:{g}") for g in groups[i:i + 4]]
+            for i in range(0, len(groups), 4)]
+    rows.append([InlineKeyboardButton("↩️ Краще ввести адресу", callback_data="byaddr")])
+    await q.edit_message_text(
+        "⚡ <b>Оберіть свою чергу</b>\n\n"
+        "Свою чергу (напр. 4.1) можна подивитися на сайті poweron.toe.com.ua або спитати в чаті будинку.\n"
+        "Без адреси я надсилатиму графік і нагадування для черги, але не знатиму про планові "
+        "й аварійні відключення саме на вашому будинку.",
+        parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(rows))
+    return CITY
+
+
+async def back_to_address(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    await q.answer()
+    await q.edit_message_text("🏙 Напишіть назву населеного пункту (напр. <b>Тернопіль</b>) або /cancel:",
+                              parse_mode=ParseMode.HTML, reply_markup=by_group_kb())
+    return CITY
+
+
+async def picked_group(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    q = update.callback_query
+    grp = q.data.split(":", 1)[1]
+    if grp not in known_groups():
+        await q.answer("Такої черги немає", show_alert=True)
+        return CITY
+    await q.answer()
+    await q.edit_message_text(f"⚡ Черга {grp}")
+    chat_id = update.effective_chat.id
+    target = ctx.user_data.get("target") or chat_id
+    return await save_sub(ctx, chat_id, target, 0, 0, "", grp, GROUP_ONLY_ADDRESS)
+
+
+async def save_sub(ctx, chat_id: int, target: int, city_id: int, street_id: int, building: str, grp: str,
+                   address: str) -> int:
+    sub_id, why = db.add_sub(target, city_id, street_id, building, grp, address)
     ctx.user_data.clear()
     if target != chat_id:
         return await finish_group(ctx, chat_id, target, sub_id, why, address, grp)
@@ -190,7 +247,19 @@ async def finish(update: Update, ctx: ContextTypes.DEFAULT_TYPE, house: dict) ->
                                             "Видаліть зайву в «🏠 Адреси».", reply_markup=kb)
         return ConversationHandler.END
     if why == "dup":
-        await ctx.bot.send_message(chat_id, "ℹ️ Ця адреса вже є у вашому списку.", reply_markup=kb)
+        await ctx.bot.send_message(chat_id, "ℹ️ Ця адреса вже є у вашому списку." if city_id else
+                                   "ℹ️ Ця черга вже є у вашому списку.", reply_markup=kb)
+    elif not city_id:
+        await ctx.bot.send_message(
+            chat_id,
+            f"✅ Додано чергу <b>{html.escape(grp)}</b> (без адреси)\n\n"
+            f"Нагадаю за {db.settings(chat_id)['remind_min']} хв до вимкнення та увімкнення і повідомлю, "
+            "якщо графік зміниться.\n"
+            "Про планові й аварійні відключення на конкретному будинку без адреси дізнатися не вийде. "
+            "Якщо захочете, адресу можна додати будь-коли в «🏠 Адреси».\n"
+            "Час нагадувань і тиху ніч можна змінити кнопкою ⚙️ внизу.",
+            parse_mode=ParseMode.HTML, reply_markup=kb,
+        )
     else:
         await ctx.bot.send_message(
             chat_id,
@@ -600,7 +669,8 @@ async def group_add(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     ctx.user_data.clear()
     ctx.user_data["target"] = gid
     await ctx.bot.send_message(chat_id, "🏙 Напишіть населений пункт будинку для групи "
-                                        "(напр. <b>Тернопіль</b>) або /cancel:", parse_mode=ParseMode.HTML)
+                                        "(напр. <b>Тернопіль</b>) або /cancel:", parse_mode=ParseMode.HTML,
+                               reply_markup=by_group_kb())
     return CITY
 
 
@@ -614,10 +684,12 @@ async def finish_group(ctx, chat_id: int, gid: int, sub_id, why: str, address: s
         await ctx.bot.send_message(chat_id, "ℹ️ Ця адреса вже є в групі.", reply_markup=kb)
         return ConversationHandler.END
     db.set_active(gid, True)
+    where = f"📍 {html.escape(address)}\n" if address != GROUP_ONLY_ADDRESS else ""
+    what = "планові й аварійні відключення" if where else "без адреси — без планових і аварійних відключень"
     await ctx.bot.send_message(
-        chat_id, f"✅ Адресу групи збережено:\n📍 {html.escape(address)}\n⚡ Черга <b>{html.escape(grp)}</b>\n\n"
+        chat_id, f"✅ {'Адресу' if where else 'Чергу'} групи збережено:\n{where}⚡ Черга <b>{html.escape(grp)}</b>\n\n"
                  "Зараз надішлю туди графік. Далі писатиму в групу нагадування за 30 хв, зміни графіка, "
-                 "планові й аварійні відключення (вночі — без звуку).",
+                 f"{what} (вночі — без звуку).",
         parse_mode=ParseMode.HTML, reply_markup=kb)
     sub = db.sub(gid, sub_id)
     await ensure_addr(sub)
@@ -638,5 +710,5 @@ async def start_new(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                                             "Спершу видаліть зайву.")
         return ConversationHandler.END
     await ctx.bot.send_message(chat_id, "🏙 Напишіть назву населеного пункту нової адреси "
-                                        "(або /cancel):")
+                                        "(або /cancel) чи оберіть лише чергу:", reply_markup=by_group_kb())
     return CITY
