@@ -34,7 +34,7 @@ async def poll_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     urgent = []
     # 1) спершу швидко перевіряємо всі черги (≈12 запитів), розсилка — потім
     for key, users in users_by_addr().items():
-        u0 = users[0]
+        u0 = next((u for u in users if u["city_id"]), users[0])  # справжня адреса, якщо є
         try:
             changes = await refresh_addr(u0["city_id"], u0["street_id"], u0["building"], u0["grp"])
             ok += 1
@@ -220,7 +220,8 @@ async def morning_job(ctx) -> None:
         parts = [f"☀️ <b>Доброго ранку! Графік на сьогодні, {now.strftime('%d.%m')}</b>"]
         for sub in db.subs(acc["chat_id"]):
             days = db.get_days(db.key_of(sub))
-            block = [f"📍 <b>{html.escape(short_label(sub))}</b> (черга {html.escape(sub['grp'])})"]
+            block = [f"📍 <b>{html.escape(short_label(sub))}</b> (черга {html.escape(sub['grp'])})"
+                     if sub["city_id"] else f"⚡ <b>Черга {html.escape(sub['grp'])}</b>"]
             if today not in days:
                 block.append("ℹ️ Графік на сьогодні ще не опубліковано")
             else:
@@ -393,7 +394,8 @@ async def _remind(ctx, users, key: str, day: str, text: str, at: datetime | None
         k = f"{u['id']}|{key}"
         if not db.was_sent(u["chat_id"], k):
             db.mark_sent(u["chat_id"], k, day)
-            addr = f"📍 {html.escape(u['address'])} (черга {html.escape(u['grp'])})"
+            addr = (f"📍 {html.escape(u['address'])} (черга {html.escape(u['grp'])})" if u["city_id"]
+                    else f"⚡ Черга {html.escape(u['grp'])}")
             # хвилини рахуємо в момент відправки — при великій розсилці вони різні для різних людей
             mins = max(1, round((at - datetime.now(TZ)).total_seconds() / 60)) if at else 0
             await safe_send(ctx, u["chat_id"], f"{text.replace('{MINS}', str(mins))}\n\n{addr}",

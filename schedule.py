@@ -149,7 +149,8 @@ def status_text(days: dict, now: datetime) -> str:
 
 def schedule_text(days: dict, address: str, group: str, now: datetime) -> str:
     today = now.date()
-    parts = [f"📍 {html.escape(address)}\n⚡ Черга <b>{html.escape(group)}</b>"]
+    head = f"⚡ Черга <b>{html.escape(group)}</b>"
+    parts = [f"📍 {html.escape(address)}\n{head}" if address else head]
     shown = [d for d in sorted(days) if date.fromisoformat(d) >= today]
     if not shown:
         parts.append("ℹ️ На сайті обленерго поки немає графіка для вашої черги.")
