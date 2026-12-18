@@ -29,6 +29,10 @@ def by_group_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton("⚡ Знаю свою чергу, без адреси", callback_data="bygrp")]])
 
 
+# Підказка, коли адресу не вдалося знайти в базі обленерго.
+OR_GROUP = "\n\nАбо, якщо знаєте свою чергу, оберіть її без адреси 👇"
+
+
 def known_groups() -> list:
     extra = {r["grp"] for r in db.c.execute("SELECT DISTINCT grp FROM subs")} - set(GROUPS)
     return list(GROUPS) + sorted(g for g in extra if re.fullmatch(r"\d{1,2}(\.\d{1,2})?", g))
@@ -78,7 +82,8 @@ async def got_city(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     found.sort(key=lambda c: (norm(c.get("name", "")) != nq,
                               not norm(c.get("name", "")).startswith(nq), c.get("name", "")))
     if not found:
-        await update.message.reply_text("Нічого не знайдено 🤔 Перевірте назву й напишіть ще раз:")
+        await update.message.reply_text("Нічого не знайдено 🤔 Перевірте назву й напишіть ще раз." + OR_GROUP,
+                                        reply_markup=by_group_kb())
         return CITY
     found = found[:MAX_BUTTONS]
     ctx.user_data["cities"] = found
@@ -102,7 +107,7 @@ async def picked_city(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         return CITY
     if not streets:
         await q.edit_message_text("Для цього населеного пункту в базі обленерго немає вулиць. "
-                                  "Напишіть іншу назву:")
+                                  "Напишіть іншу назву." + OR_GROUP, reply_markup=by_group_kb())
         return CITY
     ctx.user_data.update(city=city, streets=streets)
     await q.edit_message_text(f"🏙 {city.get('name')}{otg_name(city)}\n\n"
@@ -116,7 +121,8 @@ async def got_street(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     streets = ctx.user_data.get("streets", [])
     found = [s for s in streets if all(t in norm(s.get("name", "")) for t in toks)]
     if not found:
-        await update.message.reply_text("Такої вулиці не знайдено. Спробуйте коротше або інакше:")
+        await update.message.reply_text("Такої вулиці не знайдено. Спробуйте коротше або інакше." + OR_GROUP,
+                                        reply_markup=by_group_kb())
         return STREET
     j = " ".join(toks)
     found.sort(key=lambda s: (not norm(s.get("name", "")).startswith(j), s.get("name", "")))
@@ -144,7 +150,7 @@ async def picked_street(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         return STREET
     if not houses:
         await q.edit_message_text("Для цієї вулиці немає будинків у базі обленерго. "
-                                  "Напишіть іншу вулицю:")
+                                  "Напишіть іншу вулицю." + OR_GROUP, reply_markup=by_group_kb())
         return STREET
     ctx.user_data.update(street=street, houses=houses)
     await q.edit_message_text(f"🛣 {street.get('name')}\n\n🏠 Напишіть номер будинку (напр. <b>12</b> або <b>2а</b>):",
@@ -161,7 +167,8 @@ async def got_house(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     found = exact or [h for h in houses if norm_house(h.get("buildingName", "")).startswith(typed)]
     if not found:
         await update.message.reply_text("Такого будинку немає в базі обленерго для цієї вулиці. "
-                                        "Перевірте номер і напишіть ще раз:")
+                                        "Перевірте номер і напишіть ще раз." + OR_GROUP,
+                                        reply_markup=by_group_kb())
         return HOUSE
     found = found[:MAX_BUTTONS * 2]
     ctx.user_data["found_houses"] = found

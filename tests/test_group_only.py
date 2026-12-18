@@ -113,3 +113,35 @@ def test_addresses_view_shows_group_label():
     add_group_only(2, "3.2")
     text, kb = bot.addresses_view(2)
     assert "Черга 3.2" in str(kb.to_dict())
+
+
+def test_address_not_found_offers_group(clock, site, tg):
+    """Адресу не знайдено в базі обленерго — бот каже про це й пропонує обрати чергу."""
+    site.days["4.1"] = {TODAY: day_times()}
+    add_user(5, grp="4.1")
+    c = Chat(tg)
+    c.say(bot.start, "/start")
+    assert c.say(bot.got_city, "Львів") == bot.CITY
+    assert "Нічого не знайдено" in c.replies[-1] and "bygrp" in str(c.last_kb.to_dict())
+    c.say(bot.got_city, "Тернопіль")
+    c.tap(bot.picked_city, "city:0")
+    assert c.say(bot.got_street, "Неіснуюча") == bot.STREET
+    assert "вулиці не знайдено" in c.replies[-1] and "bygrp" in str(c.last_kb.to_dict())
+    c.say(bot.got_street, "Бандери")
+    c.tap(bot.picked_street, "street:0")
+    assert c.say(bot.got_house, "777") == bot.HOUSE
+    assert "Такого будинку немає" in c.replies[-1] and "bygrp" in str(c.last_kb.to_dict())
+    # людина натискає кнопку просто з кроку «будинок» і обирає чергу
+    c.tap(bot.pick_group, "bygrp")
+    assert c.tap(bot.picked_group, "grp:4.1") == bot.ConversationHandler.END
+    assert [(s["grp"], s["city_id"]) for s in bot.db.subs(2)] == [("4.1", 0)]
+
+
+def test_group_buttons_work_on_every_address_step():
+    app = bot.build_app()
+    conv = next(h for g in app.handlers.values() for h in g if isinstance(h, bot.ConversationHandler)
+                and h.name == "address")
+    for state in (bot.CITY, bot.STREET, bot.HOUSE):
+        patterns = [getattr(h, "pattern", None) for h in conv.states[state]]
+        assert any(p and p.match("bygrp") for p in patterns)
+        assert any(p and p.match("grp:4.1") for p in patterns)

@@ -69,6 +69,10 @@ def build_app(persistence=None) -> Application:
     app.add_handler(CommandHandler(["start", "address", "settings", "night", "stop", "resume", "help"],
                                    group_menu, filters=filters.ChatType.GROUPS))
     app.add_handler(CallbackQueryHandler(group_button, pattern=r"^g(del|on|off|panel):-?\d+(:\d+)?$"))
+    # «⚡ Знаю свою чергу» — на будь-якому кроці введення адреси (напр. коли адресу не знайдено)
+    by_group_handlers = [CallbackQueryHandler(pick_group, pattern=r"^bygrp$"),
+                         CallbackQueryHandler(back_to_address, pattern=r"^byaddr$"),
+                         CallbackQueryHandler(picked_group, pattern=r"^grp:\d{1,2}(\.\d{1,2})?$")]
     conv = ConversationHandler(
         entry_points=[CommandHandler("start", start),
                       CallbackQueryHandler(start_new, pattern=r"^add$"),
@@ -79,13 +83,13 @@ def build_app(persistence=None) -> Application:
         states={
             CITY: [MessageHandler(text & ~menu, got_city),
                    CallbackQueryHandler(picked_city, pattern=r"^city:\d+$"),
-                   CallbackQueryHandler(pick_group, pattern=r"^bygrp$"),
-                   CallbackQueryHandler(back_to_address, pattern=r"^byaddr$"),
-                   CallbackQueryHandler(picked_group, pattern=r"^grp:\d{1,2}(\.\d{1,2})?$")],
+                   *by_group_handlers],
             STREET: [MessageHandler(text & ~menu, got_street),
-                     CallbackQueryHandler(picked_street, pattern=r"^street:\d+$")],
+                     CallbackQueryHandler(picked_street, pattern=r"^street:\d+$"),
+                     *by_group_handlers],
             HOUSE: [MessageHandler(text & ~menu, got_house),
-                    CallbackQueryHandler(picked_house, pattern=r"^house:\d+$")],
+                    CallbackQueryHandler(picked_house, pattern=r"^house:\d+$"),
+                    *by_group_handlers],
         },
         fallbacks=[CommandHandler("cancel", cancel),
                    MessageHandler(menu, cancel_to_menu)],
